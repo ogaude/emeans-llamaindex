@@ -140,7 +140,7 @@ def test_num_clusters_larger_than_input_is_clamped() -> None:
     [
         ({"threshold": 1.5}, "threshold"),
         ({"max_cluster_size": 0}, ">= 1"),
-        ({"reference_k": 0}, ">= 1"),
+        ({"reference_top_k": 0}, ">= 1"),
         ({"num_clusters": 0}, ">= 1"),
         ({"neighbor_clusters": -1}, ">= 0"),
         ({"reference": object()}, "reference"),

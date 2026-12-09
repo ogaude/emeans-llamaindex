@@ -126,7 +126,7 @@ class EMeansDedupTransformation(TransformComponent):
         description="Already-indexed content to check against: emeans_core.ReferenceVectors or a LlamaIndex "
         "vector store. A node similar to a reference entry is dropped.",
     )
-    reference_k: int = Field(default=4, description="Neighbours fetched from a vector-store reference per node.")
+    reference_top_k: int = Field(default=4, description="Neighbours fetched from a vector-store reference per node.")
     normalize: bool = Field(
         default=True, description="L2-normalise before clustering. Duplicate scores always use normalised copies."
     )
@@ -177,7 +177,7 @@ class EMeansDedupTransformation(TransformComponent):
             raise ValueError(msg)
         return value
 
-    @field_validator("max_cluster_size", "reference_k", "block_size")
+    @field_validator("max_cluster_size", "reference_top_k", "block_size")
     @classmethod
     def _positive(cls, value: int) -> int:
         if value < 1:
@@ -322,7 +322,7 @@ class EMeansDedupTransformation(TransformComponent):
     # ------------------------------------------------------------------ vector-store reference
 
     def _query(self, row: np.ndarray) -> VectorStoreQuery:
-        return VectorStoreQuery(query_embedding=row.tolist(), similarity_top_k=self.reference_k)
+        return VectorStoreQuery(query_embedding=row.tolist(), similarity_top_k=self.reference_top_k)
 
     def _hits(self, results: list[VectorStoreQueryResult]) -> tuple[list[list[str]], list[list[Any]], list[BaseNode]]:
         """Each row's hit ids and vectors, and the nodes still to embed (once per hit id).

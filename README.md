@@ -66,7 +66,7 @@ this step catches near-duplicates. The two can be combined.
 ### Checking against what is already indexed
 
 `reference=` takes `ReferenceVectors(vectors, ids)` (from `emeans_core`, re-exported here) or a
-LlamaIndex vector store. A store is queried with each node's vector (`reference_k` neighbours); the
+LlamaIndex vector store. A store is queried with each node's vector (`reference_top_k` neighbours); the
 vectors of the hits come from the returned nodes, else from `SimpleVectorStore.get`, else from
 embedding the returned nodes' text with `embed_model`. A hit with none of these is an error, never a
 silent miss.
