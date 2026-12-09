@@ -46,11 +46,19 @@ this step catches near-duplicates. The two can be combined.
 - **`mode="report"`** returns every node and marks proposed drops; `find_duplicates(nodes)` returns
   the `DedupReport` alone, and `last_report` holds the last run's (with the backend that ran).
 - **`keep="longest"`** keeps the node with the longest text of each duplicate group.
-- **Metadata** (`add_metadata=True`): kept nodes list what they absorbed under `emeans_duplicates`,
-  marked nodes name their partner under `emeans_duplicate_of`, and `emeans_cluster_id` is set when
-  clustering ran. These keys are added to `excluded_embed_metadata_keys` and
-  `excluded_llm_metadata_keys`, so they reach neither embeddings nor prompts. A key already present
-  on a node is left as it is.
+- **Metadata** (`add_metadata=True`), flat values only, so vector stores that require flat metadata
+  accept them:
+
+  | Key | Type | On |
+  |---|---|---|
+  | `emeans_duplicate_count` | int | a kept node that absorbed others: how many |
+  | `emeans_duplicate_ids` | str | the same node: the absorbed nodes' ids, as a JSON list |
+  | `emeans_duplicate_of` | str | a node marked as a duplicate (report mode): the id of the node or reference entry that absorbs it |
+  | `emeans_duplicate_score` | float | the same node: its cosine similarity to that node or entry |
+  | `emeans_cluster_id` | int | every returned node, when clustering ran |
+
+  These keys are added to `excluded_embed_metadata_keys` and `excluded_llm_metadata_keys`, so they
+  reach neither embeddings nor prompts. A key already present on a node is left as it is.
 - **What changes:** the input nodes are never modified. A returned node that gets metadata or an
   embedding is a copy, with its own `metadata` dict and `excluded_*` lists; the others are the input
   objects.

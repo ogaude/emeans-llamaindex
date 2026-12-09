@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import multiprocessing
 import threading
 from collections.abc import Sequence
@@ -15,13 +16,21 @@ from llama_index.core.ingestion import IngestionCache, IngestionPipeline
 from llama_index.core.schema import BaseNode, MetadataMode, TextNode, TransformComponent
 from llama_index.core.vector_stores import SimpleVectorStore
 from llama_index.core.vector_stores.types import BasePydanticVectorStore, VectorStoreQuery, VectorStoreQueryResult
+from llama_index.core.vector_stores.utils import node_to_metadata_dict
 
 from emeans_llamaindex import EMeansDedupTransformation, ReferenceVectors
 from emeans_llamaindex import dedup as dedup_module
-from emeans_llamaindex.dedup import CLUSTER_KEY, DUPLICATE_OF_KEY, DUPLICATES_KEY, RUN_KEY
+from emeans_llamaindex.dedup import (
+    CLUSTER_KEY,
+    DUPLICATE_COUNT_KEY,
+    DUPLICATE_IDS_KEY,
+    DUPLICATE_OF_KEY,
+    DUPLICATE_SCORE_KEY,
+    RUN_KEY,
+)
 from tests.conftest import KeyedEmbedding, blobs, make_nodes
 
-OUR_KEYS = (CLUSTER_KEY, DUPLICATES_KEY, DUPLICATE_OF_KEY)
+OUR_KEYS = (CLUSTER_KEY, DUPLICATE_COUNT_KEY, DUPLICATE_IDS_KEY, DUPLICATE_OF_KEY, DUPLICATE_SCORE_KEY)
 
 
 def pairs(dim: int = 8) -> np.ndarray:
@@ -69,9 +78,10 @@ def test_exact_duplicates_keep_first_with_provenance() -> None:
     out = EMeansDedupTransformation()(nodes)
     assert [n.node_id for n in out] == ["node-0", "node-1", "node-2", "node-3"]
     by_id = {n.node_id: n for n in out}
-    assert by_id["node-1"].metadata[DUPLICATES_KEY] == [{"id": "node-4", "index": 4, "score": pytest.approx(1.0)}]
-    assert by_id["node-3"].metadata[DUPLICATES_KEY] == [{"id": "node-5", "index": 5, "score": pytest.approx(1.0)}]
-    assert DUPLICATES_KEY not in by_id["node-0"].metadata
+    assert by_id["node-1"].metadata[DUPLICATE_COUNT_KEY] == 1
+    assert json.loads(by_id["node-1"].metadata[DUPLICATE_IDS_KEY]) == ["node-4"]
+    assert json.loads(by_id["node-3"].metadata[DUPLICATE_IDS_KEY]) == ["node-5"]
+    assert DUPLICATE_IDS_KEY not in by_id["node-0"].metadata
     assert CLUSTER_KEY not in by_id["node-0"].metadata  # no clustering ran on 6 nodes
 
 
@@ -93,7 +103,8 @@ def test_report_mode_and_find_duplicates() -> None:
     step = EMeansDedupTransformation(mode="report")
     out = step(nodes)
     assert [n.node_id for n in out] == [n.node_id for n in nodes]
-    assert out[4].metadata[DUPLICATE_OF_KEY] == {"id": "node-1", "index": 1, "score": pytest.approx(1.0)}
+    assert out[4].metadata[DUPLICATE_OF_KEY] == "node-1"
+    assert out[4].metadata[DUPLICATE_SCORE_KEY] == pytest.approx(1.0)
     report = step.find_duplicates(nodes)
     assert report.kept == [0, 1, 2, 3]
     assert [(d.index, d.kept_index) for d in report.drops] == [(4, 1), (5, 3)]
@@ -169,7 +180,7 @@ def test_deterministic_on_cpu() -> None:
 def test_added_keys_do_not_reach_embeddings_or_prompts() -> None:
     x = blobs(20, 30, spread=0.02, seed=3)
     out = EMeansDedupTransformation(threshold=0.99, max_cluster_size=64, device="cpu", mode="report")(make_nodes(x))
-    marked = [n for n in out if DUPLICATES_KEY in n.metadata or DUPLICATE_OF_KEY in n.metadata]
+    marked = [n for n in out if DUPLICATE_IDS_KEY in n.metadata or DUPLICATE_OF_KEY in n.metadata]
     assert marked and all(CLUSTER_KEY in n.metadata for n in out)
     for node in out:
         for mode in (MetadataMode.EMBED, MetadataMode.LLM):
@@ -177,6 +188,16 @@ def test_added_keys_do_not_reach_embeddings_or_prompts() -> None:
             assert not any(key in content for key in OUR_KEYS)
             assert "source" in content  # user metadata still there
         assert node.get_content(metadata_mode=MetadataMode.ALL).count("emeans_") >= 1
+
+
+def test_metadata_is_flat_for_vector_stores() -> None:
+    x = blobs(20, 30, spread=0.02, seed=3)
+    settings = {"threshold": 0.99, "max_cluster_size": 64, "device": "cpu"}
+    for mode in ("drop", "report"):
+        out = EMeansDedupTransformation(mode=mode, **settings)(make_nodes(x))
+        assert any(DUPLICATE_IDS_KEY in n.metadata for n in out)
+        for node in out:
+            node_to_metadata_dict(node, flat_metadata=True)  # raises on nested values
 
 
 def test_inputs_are_never_modified() -> None:
@@ -205,10 +226,10 @@ def test_unchanged_nodes_are_returned_as_is() -> None:
 
 def test_existing_user_keys_are_kept(caplog: pytest.LogCaptureFixture) -> None:
     nodes = make_nodes(pairs())
-    nodes[1].metadata[DUPLICATES_KEY] = "mine"
+    nodes[1].metadata[DUPLICATE_IDS_KEY] = "mine"
     out = EMeansDedupTransformation()(nodes)
-    assert out[1].metadata[DUPLICATES_KEY] == "mine"
-    assert DUPLICATES_KEY not in out[1].excluded_embed_metadata_keys  # the user's key stays visible
+    assert out[1].metadata[DUPLICATE_IDS_KEY] == "mine"
+    assert DUPLICATE_IDS_KEY not in out[1].excluded_embed_metadata_keys  # the user's key stays visible
     assert "already present" in caplog.text
 
 
@@ -238,7 +259,8 @@ def test_reference_vectors() -> None:
     x = pairs()
     ref = ReferenceVectors(x[:1], ["old-0"])
     out = EMeansDedupTransformation(reference=ref, mode="report")(make_nodes(x))
-    assert out[0].metadata[DUPLICATE_OF_KEY] == {"reference_id": "old-0", "score": pytest.approx(1.0)}
+    assert out[0].metadata[DUPLICATE_OF_KEY] == "old-0"
+    assert out[0].metadata[DUPLICATE_SCORE_KEY] == pytest.approx(1.0)
 
 
 def test_simple_vector_store_reference_uses_stored_vectors() -> None:
@@ -254,7 +276,8 @@ def test_store_nodes_with_embeddings() -> None:
     store = NodeStore()
     store.add(make_nodes(x[:1], prefix="old"))
     out = EMeansDedupTransformation(reference=store, mode="report")(make_nodes(x))
-    assert out[0].metadata[DUPLICATE_OF_KEY] == {"reference_id": "old-0", "score": pytest.approx(1.0)}
+    assert out[0].metadata[DUPLICATE_OF_KEY] == "old-0"
+    assert out[0].metadata[DUPLICATE_SCORE_KEY] == pytest.approx(1.0)
 
 
 def test_store_hits_without_vectors_need_embed_model() -> None:

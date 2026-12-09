@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import multiprocessing
 import sys
 import uuid
@@ -27,21 +28,31 @@ from llama_index.core.schema import BaseNode, TransformComponent
 from llama_index.core.vector_stores.simple import SimpleVectorStore
 from llama_index.core.vector_stores.types import BasePydanticVectorStore, VectorStoreQuery, VectorStoreQueryResult
 
-from emeans_llamaindex._nodes import annotated, check_count, embed_text, node_ref, plan_vectors, text_lengths
+from emeans_llamaindex._nodes import annotated, check_count, embed_text, plan_vectors, text_lengths
 
 __all__ = [
     "CLUSTER_KEY",
-    "DUPLICATES_KEY",
+    "DUPLICATE_COUNT_KEY",
+    "DUPLICATE_IDS_KEY",
     "DUPLICATE_OF_KEY",
+    "DUPLICATE_SCORE_KEY",
     "DedupReport",
     "DuplicateDrop",
     "EMeansDedupTransformation",
     "ReferenceVectors",
 ]
 
+# Metadata values are flat (str, int or float), as LlamaIndex vector stores with flat metadata require.
 CLUSTER_KEY = "emeans_cluster_id"
-DUPLICATES_KEY = "emeans_duplicates"
+"""int: the node's blocking cluster, when clustering ran."""
+DUPLICATE_COUNT_KEY = "emeans_duplicate_count"
+"""int, on a kept node: how many nodes of the batch it absorbed."""
+DUPLICATE_IDS_KEY = "emeans_duplicate_ids"
+"""str, on a kept node: the absorbed nodes' ids, as a JSON list."""
 DUPLICATE_OF_KEY = "emeans_duplicate_of"
+"""str, on a node marked as a duplicate (report mode): the id of the node or reference entry that absorbs it."""
+DUPLICATE_SCORE_KEY = "emeans_duplicate_score"
+"""float, with ``emeans_duplicate_of``: the cosine similarity to that node or entry."""
 RUN_KEY = "emeans_run"
 """Key ``to_dict`` adds with a new value on every call, so that ``IngestionCache`` never serves a stale dedup."""
 
@@ -121,8 +132,9 @@ class EMeansDedupTransformation(TransformComponent):
     )
     add_metadata: bool = Field(
         default=True,
-        description="Record emeans_duplicates / emeans_duplicate_of / emeans_cluster_id (existing keys kept), "
-        "excluded from embeddings and LLM prompts.",
+        description="Record emeans_duplicate_count / emeans_duplicate_ids / emeans_duplicate_of / "
+        "emeans_duplicate_score / emeans_cluster_id as flat values (existing keys kept), excluded from embeddings "
+        "and LLM prompts.",
     )
     device: Literal["auto", "cpu", "gpu", "rocm", "cuda"] = Field(
         default="auto",
@@ -254,14 +266,12 @@ class EMeansDedupTransformation(TransformComponent):
     def _materialize(
         self, nodes: Sequence[BaseNode], report: DedupReport, computed: dict[int, list[float]]
     ) -> list[BaseNode]:
-        absorbed: dict[int, list[dict[str, Any]]] = {}
+        absorbed: dict[int, list[str]] = {}
         drop_of: dict[int, DuplicateDrop] = {}
         for drop in report.drops:
             drop_of[drop.index] = drop
             if drop.kept_index is not None:
-                absorbed.setdefault(drop.kept_index, []).append(
-                    {**node_ref(nodes[drop.index], drop.index), "score": float(drop.score)}
-                )
+                absorbed.setdefault(drop.kept_index, []).append(nodes[drop.index].node_id)
         indexes = report.kept if self.mode == "drop" else list(range(len(nodes)))
         out = []
         for i in indexes:
@@ -270,15 +280,16 @@ class EMeansDedupTransformation(TransformComponent):
                 if report.backend != "none":
                     updates[CLUSTER_KEY] = int(report.cluster_ids[i])
                 if i in absorbed:
-                    updates[DUPLICATES_KEY] = absorbed[i]
+                    updates[DUPLICATE_COUNT_KEY] = len(absorbed[i])
+                    updates[DUPLICATE_IDS_KEY] = json.dumps(absorbed[i])
                 proposed = drop_of.get(i)
                 if proposed is not None:
-                    target = (
-                        node_ref(nodes[proposed.kept_index], proposed.kept_index)
+                    updates[DUPLICATE_OF_KEY] = (
+                        nodes[proposed.kept_index].node_id
                         if proposed.kept_index is not None
-                        else {"reference_id": proposed.reference_id}
+                        else str(proposed.reference_id)
                     )
-                    updates[DUPLICATE_OF_KEY] = {**target, "score": float(proposed.score)}
+                    updates[DUPLICATE_SCORE_KEY] = float(proposed.score)
             embedding = computed.get(i)
             if updates or embedding is not None:
                 out.append(annotated(nodes[i], updates, owner=_OWNER, embedding=embedding))

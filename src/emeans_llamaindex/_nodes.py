@@ -48,11 +48,6 @@ def text_lengths(nodes: Sequence[BaseNode]) -> list[int]:
     return [len(node.get_content(metadata_mode=MetadataMode.NONE)) for node in nodes]
 
 
-def node_ref(node: BaseNode, index: int) -> dict[str, Any]:
-    """Identify a node in provenance metadata: its id and its index in the batch."""
-    return {"id": node.node_id, "index": index}
-
-
 def annotated(
     node: BaseNode,
     updates: dict[str, Any],
