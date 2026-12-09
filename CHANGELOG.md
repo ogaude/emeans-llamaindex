@@ -12,3 +12,7 @@ the minor version.
 - Packaging (`llama-index-core>=0.14.0,<0.15`, `emeans-core>=0.2.5,<0.3`, `[rocm]` extra through
   `emeans-core[rocm]`), CI on the CPU, and a manual release workflow with trusted publishing.
 - `python -m emeans_llamaindex.env`: a sanitised platform manifest for bug reports and benchmarks.
+- `EMeansDedupTransformation`: near-duplicate removal in an `IngestionPipeline` through
+  `emeans_core.dedup`, with report mode, `keep="longest"`, `ReferenceVectors` or a vector store as
+  reference, and sync and async paths. It never reuses an `IngestionCache` result and raises in a
+  pipeline worker process (`num_workers > 1`).

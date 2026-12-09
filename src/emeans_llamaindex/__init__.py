@@ -4,6 +4,14 @@ Importing this package never imports faiss, torch or emeans-rocm: the clustering
 (emeans-core) loads on first use.
 """
 
+from emeans_llamaindex.dedup import DedupReport, DuplicateDrop, EMeansDedupTransformation, ReferenceVectors
+
 __version__ = "0.1.0"
 
-__all__ = ["__version__"]
+__all__ = [
+    "DedupReport",
+    "DuplicateDrop",
+    "EMeansDedupTransformation",
+    "ReferenceVectors",
+    "__version__",
+]

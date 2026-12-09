@@ -29,5 +29,11 @@ def test_import_with_star_does_not_load_backend() -> None:
 def test_public_api() -> None:
     import emeans_llamaindex
 
-    assert emeans_llamaindex.__all__ == ["__version__"]
+    assert emeans_llamaindex.__all__ == [
+        "DedupReport",
+        "DuplicateDrop",
+        "EMeansDedupTransformation",
+        "ReferenceVectors",
+        "__version__",
+    ]
     assert isinstance(emeans_llamaindex.__version__, str)
