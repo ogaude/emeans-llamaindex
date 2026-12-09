@@ -1,0 +1,9 @@
+"""e-means (k-means) near-duplicate removal and diversity reranking for LlamaIndex.
+
+Importing this package never imports faiss, torch or emeans-rocm: the clustering backend
+(emeans-core) loads on first use.
+"""
+
+__version__ = "0.1.0"
+
+__all__ = ["__version__"]

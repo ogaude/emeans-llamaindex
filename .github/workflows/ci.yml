@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run ruff format --check src tests
+      - run: uv run ruff check src tests
+      - run: uv run mypy
+
+  test:
+    # CPU only: GPU tests are marked and skip themselves without a GPU.
+    name: test (py${{ matrix.python }}, llama-index-core ${{ matrix.core }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"]
+        core: ["oldest", "latest"]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: |
+          uv venv --python ${{ matrix.python }}
+          PIN=""
+          if [ "${{ matrix.core }}" = "oldest" ]; then PIN="llama-index-core==0.14.0"; fi
+          uv pip install -e . $PIN pytest pytest-asyncio
+          uv pip list | grep -Ei "llama-index|emeans|numpy|faiss"
+      - name: Test
+        run: uv run --no-sync pytest -q -ra
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - run: uv build
+      - name: Install the wheel in a clean CPU environment
+        run: |
+          uv venv /tmp/wheel-env
+          VIRTUAL_ENV=/tmp/wheel-env uv pip install dist/*.whl
+          /tmp/wheel-env/bin/python -c "import emeans_llamaindex, sys; assert 'torch' not in sys.modules and 'faiss' not in sys.modules; print(emeans_llamaindex.__version__)"
+          /tmp/wheel-env/bin/python -m emeans_llamaindex.env --alias ci --no-gpu > /dev/null

@@ -1,0 +1,99 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "emeans-llamaindex"
+version = "0.1.0"
+description = "LlamaIndex (llama-index) near-duplicate removal and diversity reranking built on e-means k-means (CPU, optional ROCm/CUDA GPU)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "Olivier Gaude", email = "ogaude.code@proton.me" }]
+keywords = [
+    "llamaindex",
+    "llama-index",
+    "e-means",
+    "k-means",
+    "clustering",
+    "deduplication",
+    "rag",
+    "reranking",
+    "faiss",
+    "rocm",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+# The clustering backend and the duplicate check come from emeans-core (numpy, faiss-cpu).
+dependencies = [
+    "llama-index-core>=0.14.0,<0.15",
+    "emeans-core>=0.2.5,<0.3",
+    "numpy>=2.0,<3",
+]
+
+[project.optional-dependencies]
+# AMD GPUs: emeans-core's own extra, which chooses the GPU engine and its version. It does not
+# install torch: install a ROCm build of torch first (see README). There is no torch extra: pip would
+# take the PyPI (CUDA) wheel.
+rocm = ["emeans-core[rocm]>=0.2.5,<0.3"]
+
+[project.urls]
+Source = "https://github.com/ogaude/emeans-llamaindex"
+Issues = "https://github.com/ogaude/emeans-llamaindex/issues"
+Changelog = "https://github.com/ogaude/emeans-llamaindex/blob/main/CHANGELOG.md"
+
+[dependency-groups]
+test = ["pytest>=8", "pytest-asyncio>=0.24"]
+lint = ["ruff>=0.8", "mypy>=1.13"]
+dev = [{ include-group = "test" }, { include-group = "lint" }]
+
+[tool.uv]
+default-groups = ["dev"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/emeans_llamaindex"]
+
+[tool.hatch.build.targets.sdist]
+only-include = ["src", "tests", "LICENSE", "README.md", "CHANGELOG.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "gpu: needs a GPU visible to torch (skipped otherwise)",
+    "integration: needs network or optional packages",
+]
+filterwarnings = ["error::pytest.PytestUnraisableExceptionWarning"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "N", "S", "PT"]
+ignore = ["S101", "S311"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "N", "PT011", "PT018", "RUF059", "B905"]
+"benchmarks/**" = ["S", "N"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+files = ["src"]
+
+[[tool.mypy.overrides]]
+module = ["faiss.*", "torch.*"]
+ignore_missing_imports = true
