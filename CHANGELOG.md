@@ -21,3 +21,7 @@ the minor version.
   `NodeWithScore.score`, or retrieval order when a score is missing. Embeddings come from the nodes,
   an `EmbeddingCache` or an embedding model. Optional `emeans_cluster_id` metadata, sync and async
   paths.
+- CPU benchmarks (`benchmarks/`, `BENCHMARKS.md`): the dedup step's overhead over `emeans_core.dedup`,
+  alone and in an `IngestionPipeline`, and the postprocessor's latency and topic coverage. A test runs
+  every Python block of the README, which now notes that `IngestionPipeline`'s default cache stores an
+  unused copy of each dedup batch (`disable_cache=True` avoids it).

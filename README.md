@@ -34,7 +34,8 @@ nodes = pipeline.run(documents=documents)
 A node is dropped when its cosine similarity to an earlier kept node is at least `threshold`. e-means
 splits large batches into clusters and compares each node within its own cluster and the
 `neighbor_clusters` nearest others, so a duplicate can be missed but a drop is always a real pair.
-Batches of at most `max_cluster_size` nodes are compared exactly. The check itself is
+With the default `num_clusters=None`, batches of at most `max_cluster_size` nodes skip clustering
+and are compared exactly. The check itself is
 `emeans_core.dedup`; its parameters keep their names here.
 
 LlamaIndex's docstore strategies (`DUPLICATES_ONLY`, `UPSERTS`) skip nodes whose hash is identical;
@@ -76,7 +77,10 @@ silent miss.
 - `IngestionCache` keys a step by its input text and metadata and by its settings, not by the
   embeddings it reads, so a cached dedup result could belong to other vectors or to a reference that
   has changed. This step therefore never reuses a cached result: it runs on every call (the cache
-  still stores an unused entry per run). Steps before and after it keep their cache.
+  still stores an unused entry per run). Steps before and after it keep their cache. Storing that
+  entry copies the batch, which costs time on large batches (see BENCHMARKS.md): if you do not use
+  the cache, build the pipeline with `disable_cache=True`, or run this step on the pipeline's
+  result.
 - `num_workers > 1` splits the nodes across processes, and dedup in each would miss duplicates
   across them. The step raises in a pipeline worker instead. Run the pipeline with one worker, or a
   parallel pipeline without this step and then this step on its result.
