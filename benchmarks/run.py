@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import argparse
 import gc
+import os
+import subprocess
 import sys
 import time
 import traceback
@@ -42,9 +44,29 @@ def _err(error: BaseException) -> dict[str, str]:
     return {"type": type(error).__name__, "message": str(error)[:500], "trace": traceback.format_exc()[-2000:]}
 
 
-def _record(args: argparse.Namespace, manifest: dict[str, Any], workload: str, **fields: Any) -> None:
+def _loadavg() -> list[float] | None:
+    """1, 5 and 15-minute load averages. Coarse: they include this benchmark's own threads and the kernel
+    updates them every 5 s, so they flag heavy competing work only, not small interference."""
+    try:
+        return [round(v, 2) for v in os.getloadavg()]
+    except (AttributeError, OSError):
+        return None
+
+
+def _record(
+    args: argparse.Namespace,
+    manifest: dict[str, Any],
+    workload: str,
+    *,
+    loadavg_before: list[float] | None = None,
+    **fields: Any,
+) -> None:
+    fields["loadavg_before"] = loadavg_before
+    fields["loadavg_after"] = _loadavg()
     harness.write_record(args.out, {"workload": workload, "manifest": manifest, **fields})
     status = fields.get("status", "ok")
+    if status != "ok":
+        args.errors += 1
     params = fields.get("params", {})
     timing = fields.get("timing", {}).get("end_to_end_ms") or {}
     print(
@@ -69,54 +91,85 @@ def _quality(report: Any, group: np.ndarray) -> dict[str, Any]:
     }
 
 
-def run_dedup(args: argparse.Namespace, manifest: dict[str, Any]) -> None:
+DEDUP_PATHS = ("emeans_core.dedup (matrix)", "EMeansDedupTransformation (nodes)", "IngestionPipeline.run")
+
+
+def _dedup_params(args: argparse.Namespace, n: int, d: int, path: str) -> dict[str, Any]:
+    from emeans_llamaindex import EMeansDedupTransformation
+
+    defaults = {name: field.default for name, field in EMeansDedupTransformation.model_fields.items()}
+    return {
+        "path": path,
+        "n": n,
+        "d": d,
+        "device": "cpu",
+        "precision": "fp32",
+        "threshold": defaults["threshold"],
+        "k_rule": "round(sqrt(n))",
+        "neighbor_clusters": defaults["neighbor_clusters"],
+        "max_cluster_size": defaults["max_cluster_size"],
+        "keep": defaults["keep"],
+        "seed": args.seed,
+        "data_seed": args.seed,
+        "dup_rate": args.dup_rate,
+        "generator": "synthetic-v1: gaussian unit rows + noisy copies",
+        "note": "nodes built once outside the timer; embeddings precomputed; pipeline cache cleared before "
+        "each call, outside the timer",
+    }
+
+
+def _dedup_one(args: argparse.Namespace, manifest: dict[str, Any], n: int, d: int) -> None:
+    """One (n, d) configuration; everything it builds goes out of scope when it returns.
+
+    A failure while building the inputs is recorded for every path, with its n and d, so the report shows
+    the row as failed instead of losing it."""
     from emeans_core import dedup
     from llama_index.core.ingestion import IngestionPipeline
     from llama_index.core.schema import TextNode
 
     from emeans_llamaindex import EMeansDedupTransformation
 
+    before = _loadavg()
+    try:
+        data = bench_data.synthetic(n, d, dup_rate=args.dup_rate, seed=args.seed)
+        nodes = [TextNode(id_=f"n{i}", text=f"chunk {i}", embedding=row.tolist()) for i, row in enumerate(data.x)]
+        step = EMeansDedupTransformation(device="cpu", seed=args.seed)
+        pipeline = IngestionPipeline(transformations=[step])
+    except Exception as error:
+        for path in DEDUP_PATHS:
+            params = {**_dedup_params(args, n, d, path), "failed_in": "input construction"}
+            _record(args, manifest, "dedup", params=params, status="error", error=_err(error), loadavg_before=before)
+        return
+    # (call, setup before each call): the pipeline's cache gets a new unused entry per run (the step
+    # never reuses one); clearing it outside the timer keeps one run's entry out of the next run's memory.
+    calls = {
+        DEDUP_PATHS[0]: (lambda: dedup(data.x, device="cpu", seed=args.seed), None),
+        DEDUP_PATHS[1]: (lambda: step(nodes), None),
+        DEDUP_PATHS[2]: (lambda: pipeline.run(nodes=nodes), lambda: pipeline.cache.clear()),
+    }
+    for path, (fn, setup) in calls.items():
+        params = {**_dedup_params(args, n, d, path), "noise_scale": list(data.noise)}
+        before = _loadavg()
+        try:
+            result, measured = harness.measure(fn, device="cpu", warmup=args.warmup, repeats=args.repeats, setup=setup)
+            report = result if path == DEDUP_PATHS[0] else step.last_report
+            quality = _quality(report, data.group)
+            if path != DEDUP_PATHS[0]:
+                quality["nodes_returned"] = len(result)
+            del result, report
+            _record(
+                args, manifest, "dedup", params=params, quality=quality, status="ok", loadavg_before=before, **measured
+            )
+        except Exception as error:  # record failures instead of hiding them
+            _record(args, manifest, "dedup", params=params, status="error", error=_err(error), loadavg_before=before)
+
+
+def run_dedup(args: argparse.Namespace, manifest: dict[str, Any]) -> None:
     for n in args.sizes:
         for d in args.dims:
             gc.collect()
-            data = bench_data.synthetic(n, d, dup_rate=args.dup_rate, seed=args.seed)
-            nodes = [TextNode(id_=f"n{i}", text=f"chunk {i}", embedding=row.tolist()) for i, row in enumerate(data.x)]
-            step = EMeansDedupTransformation(device="cpu", seed=args.seed)
-            pipeline = IngestionPipeline(transformations=[step])
-            paths = {
-                "emeans_core.dedup (matrix)": lambda x=data.x: dedup(x, device="cpu", seed=args.seed),
-                "EMeansDedupTransformation (nodes)": lambda step=step, nodes=nodes: step(nodes),
-                "IngestionPipeline.run": lambda pipeline=pipeline, nodes=nodes: pipeline.run(nodes=nodes),
-            }
-            for path, fn in paths.items():
-                params = {
-                    "path": path,
-                    "n": n,
-                    "d": d,
-                    "device": "cpu",
-                    "precision": "fp32",
-                    "threshold": step.threshold,
-                    "k_rule": "round(sqrt(n))",
-                    "neighbor_clusters": step.neighbor_clusters,
-                    "max_cluster_size": step.max_cluster_size,
-                    "keep": step.keep,
-                    "seed": args.seed,
-                    "dup_rate": args.dup_rate,
-                    "noise_scale": list(data.noise),
-                    "generator": "synthetic-v1: gaussian unit rows + noisy copies",
-                    "note": "nodes built once outside the timer; embeddings precomputed",
-                }
-                try:
-                    result, measured = harness.measure(fn, device="cpu", warmup=args.warmup, repeats=args.repeats)
-                    report = result if path.startswith("emeans_core") else step.last_report
-                    quality = _quality(report, data.group)
-                    if not path.startswith("emeans_core"):
-                        quality["nodes_returned"] = len(result)
-                    _record(args, manifest, "dedup", params=params, quality=quality, status="ok", **measured)
-                except Exception as error:  # record failures instead of hiding them
-                    _record(args, manifest, "dedup", params=params, status="error", error=_err(error))
-            del data, nodes, step, pipeline
-            gc.collect()
+            _dedup_one(args, manifest, n, d)
+    gc.collect()
 
 
 def _topics_batch(rng: np.random.Generator, n: int, d: int, topics: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -133,72 +186,103 @@ def _topics_batch(rng: np.random.Generator, n: int, d: int, topics: int) -> tupl
     return x, topic, x @ q
 
 
-def run_diversity(args: argparse.Namespace, manifest: dict[str, Any]) -> None:
+def _diversity_one(args: argparse.Namespace, manifest: dict[str, Any], n: int, d: int, top_n: int) -> None:
     from llama_index.core.schema import NodeWithScore, TextNode
 
     from emeans_llamaindex import EMeansDiversityPostprocessor
 
-    rng = np.random.default_rng(args.seed)
     topics = 5
+    defaults = {name: field.default for name, field in EMeansDiversityPostprocessor.model_fields.items()}
+    params = {
+        "path": "EMeansDiversityPostprocessor.postprocess_nodes",
+        "device": "cpu",
+        "precision": "fp32",
+        "n": n,
+        "d": d,
+        "top_n": top_n,
+        "num_clusters": top_n,
+        "nodes_per_cluster": defaults["nodes_per_cluster"],
+        "normalize": defaults["normalize"],
+        "seed": defaults["seed"],
+        "data_seed": [args.seed, n, d],
+        "queries": args.queries,
+        "topics": topics,
+        "note": "per-query latency; embeddings on the nodes (no embedding time)",
+    }
+    before = _loadavg()
+    try:
+        # One generator per configuration: its batches do not depend on which configurations ran before.
+        rng = np.random.default_rng((args.seed, n, d))
+        batches = []
+        for _ in range(args.queries):
+            x, topic, scores = _topics_batch(rng, n, d, topics)
+            nodes = [
+                NodeWithScore(node=TextNode(id_=f"t{t}-{i}", text=f"d{i}", embedding=v.tolist()), score=float(s))
+                for i, (v, t, s) in enumerate(zip(x, topic, scores, strict=True))
+            ]
+            batches.append((nodes, topic, scores))
+        post = EMeansDiversityPostprocessor(top_n=top_n, device="cpu")
+        state = {"i": 0}
+
+        def one() -> Any:
+            nodes, _, _ = batches[state["i"] % len(batches)]
+            state["i"] += 1
+            return post.postprocess_nodes(nodes)
+
+        _, measured = harness.measure(one, device="cpu", warmup=5, repeats=max(args.repeats, args.queries))
+        ours: list[int] = []
+        plain: list[int] = []
+        kept_score: list[float] = []
+        for nodes, topic, scores in batches:
+            result = post.postprocess_nodes(nodes)
+            index = {nws.node.node_id: i for i, nws in enumerate(nodes)}
+            picked = [index[r.node.node_id] for r in result]
+            best = np.argsort(-scores, kind="stable")[:top_n]
+            ours.append(len(set(topic[picked].tolist())))
+            plain.append(len(set(topic[best].tolist())))
+            kept_score.append(float(scores[picked].mean() / scores[best].mean()))
+        quality = {
+            "topics_covered_mean": float(np.mean(ours)),
+            "topics_covered_plain_top_n_mean": float(np.mean(plain)),
+            "mean_score_vs_plain_top_n": float(np.mean(kept_score)),
+        }
+        _record(
+            args, manifest, "diversity", params=params, quality=quality, status="ok", loadavg_before=before, **measured
+        )
+    except Exception as error:
+        _record(args, manifest, "diversity", params=params, status="error", error=_err(error), loadavg_before=before)
+
+
+def run_diversity(args: argparse.Namespace, manifest: dict[str, Any]) -> None:
     for d in args.dims:
         for n in (20, 50, 100):
-            batches = []
-            for _ in range(args.queries):
-                x, topic, scores = _topics_batch(rng, n, d, topics)
-                nodes = [
-                    NodeWithScore(node=TextNode(id_=f"t{t}-{i}", text=f"d{i}", embedding=v.tolist()), score=float(s))
-                    for i, (v, t, s) in enumerate(zip(x, topic, scores, strict=True))
-                ]
-                batches.append((nodes, topic, scores))
-            for top_n in (4,):
-                post = EMeansDiversityPostprocessor(top_n=top_n, device="cpu")
-                state = {"i": 0}
+            _diversity_one(args, manifest, n, d, top_n=4)
 
-                def one(
-                    post: EMeansDiversityPostprocessor = post,
-                    state: dict[str, int] = state,
-                    batches: list[Any] = batches,
-                ) -> Any:
-                    nodes, _, _ = batches[state["i"] % len(batches)]
-                    state["i"] += 1
-                    return post.postprocess_nodes(nodes)
 
-                params = {
-                    "path": "EMeansDiversityPostprocessor.postprocess_nodes",
-                    "device": "cpu",
-                    "precision": "fp32",
-                    "n": n,
-                    "d": d,
-                    "top_n": top_n,
-                    "num_clusters": top_n,
-                    "nodes_per_cluster": post.nodes_per_cluster,
-                    "normalize": post.normalize,
-                    "seed": post.seed,
-                    "queries": args.queries,
-                    "topics": topics,
-                    "note": "per-query latency; embeddings on the nodes (no embedding time)",
-                }
-                try:
-                    _, measured = harness.measure(one, device="cpu", warmup=5, repeats=max(args.repeats, args.queries))
-                    ours: list[int] = []
-                    plain: list[int] = []
-                    kept_score: list[float] = []
-                    for nodes, topic, scores in batches:
-                        result = post.postprocess_nodes(nodes)
-                        index = {nws.node.node_id: i for i, nws in enumerate(nodes)}
-                        picked = [index[r.node.node_id] for r in result]
-                        best = np.argsort(-scores, kind="stable")[:top_n]
-                        ours.append(len(set(topic[picked].tolist())))
-                        plain.append(len(set(topic[best].tolist())))
-                        kept_score.append(float(scores[picked].mean() / scores[best].mean()))
-                    quality = {
-                        "topics_covered_mean": float(np.mean(ours)),
-                        "topics_covered_plain_top_n_mean": float(np.mean(plain)),
-                        "mean_score_vs_plain_top_n": float(np.mean(kept_score)),
-                    }
-                    _record(args, manifest, "diversity", params=params, quality=quality, status="ok", **measured)
-                except Exception as error:
-                    _record(args, manifest, "diversity", params=params, status="error", error=_err(error))
+def _git_dirty() -> bool | None:
+    """Whether the package or benchmark sources differ from the recorded commit (None: unknown)."""
+    root = Path(__file__).resolve().parents[1]
+    try:
+        out = subprocess.run(
+            [
+                "git",
+                "status",
+                "--porcelain",
+                "--",
+                "src",
+                "benchmarks/run.py",
+                "benchmarks/harness.py",
+                "benchmarks/data.py",
+            ],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return bool(out.strip())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -219,21 +303,22 @@ def main(argv: list[str] | None = None) -> int:
     args.sizes = [int(v) for v in args.sizes.split(",")]
     args.dims = [int(v) for v in args.dims.split(",")]
     args.out = args.out or harness.default_output(args.alias)
+    args.errors = 0
 
     from emeans_llamaindex.env import collect_env
 
     manifest = collect_env(args.alias, include_gpu=False)
     manifest["run_started_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    manifest["niceness"] = os.nice(0) if hasattr(os, "nice") else None
+    manifest["emeans_llamaindex_git_dirty"] = _git_dirty()
     runners = {"dedup": run_dedup, "diversity": run_diversity}
-    failed = 0
     for workload in WORKLOADS if "all" in args.workloads else tuple(args.workloads):
         try:
             runners[workload](args, manifest)
         except Exception as error:  # keep going: one broken workload must not hide the others
-            failed += 1
             _record(args, manifest, workload, params={}, status="error", error=_err(error))
-    print(f"results appended to {args.out}")
-    return 1 if failed else 0
+    print(f"results appended to {args.out}" + (f"; {args.errors} failed (status=error)" if args.errors else ""))
+    return 1 if args.errors else 0
 
 
 if __name__ == "__main__":

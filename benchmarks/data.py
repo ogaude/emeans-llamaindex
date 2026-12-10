@@ -1,7 +1,7 @@
 """Benchmark inputs: synthetic vectors with injected near-duplicates.
 
-Copied unchanged from emeans-core's ``benchmarks/data.py`` (``synthetic-v1``), so the dedup results
-here line up with the engine-level results there.
+The code is emeans-core's ``benchmarks/data.py`` (``synthetic-v1``), unchanged, so the dedup results
+here line up with the engine-level results there; only the memory note below is corrected.
 """
 
 from __future__ import annotations
@@ -25,7 +25,8 @@ def synthetic(
 ) -> Synthetic:
     """``n`` unit rows; ``dup_rate * n`` are noisy copies of random originals (cosine about 0.94-0.995).
 
-    Built in place in float32 to keep peak memory near one copy of the matrix.
+    Built in place in float32. The final shuffle (``x[:] = x[perm]``) briefly holds a second copy, so
+    peak memory during generation is about two copies of the matrix.
     """
     rng = np.random.default_rng(seed)
     n_dup = round(n * dup_rate)
