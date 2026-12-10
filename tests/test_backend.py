@@ -33,6 +33,7 @@ def test_public_api() -> None:
         "DedupReport",
         "DuplicateDrop",
         "EMeansDedupTransformation",
+        "EMeansDiversityPostprocessor",
         "ReferenceVectors",
         "__version__",
     ]

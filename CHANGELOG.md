@@ -16,3 +16,8 @@ the minor version.
   `emeans_core.dedup`, with report mode, `keep="longest"`, `ReferenceVectors` or a vector store as
   reference, and sync and async paths. It never reuses an `IngestionCache` result and raises in a
   pipeline worker process (`num_workers > 1`).
+- `EMeansDiversityPostprocessor`: query-time diversity. It clusters the retrieved nodes and keeps up
+  to `top_n` best-scored nodes, at most `nodes_per_cluster` per cluster. Relevance is
+  `NodeWithScore.score`, or retrieval order when a score is missing. Embeddings come from the nodes,
+  an `EmbeddingCache` or an embedding model. Optional `emeans_cluster_id` metadata, sync and async
+  paths.

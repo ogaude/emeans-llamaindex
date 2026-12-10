@@ -81,6 +81,41 @@ silent miss.
   across them. The step raises in a pipeline worker instead. Run the pipeline with one worker, or a
   parallel pipeline without this step and then this step on its result.
 
+## Diversity at query time: `EMeansDiversityPostprocessor`
+
+A node postprocessor for a query engine or retriever. Retrieve more nodes than you need; it clusters
+them by embedding and keeps the best-scored ones from different clusters, so the answer is not built
+from near-identical passages.
+
+```python
+from emeans_llamaindex import EMeansDiversityPostprocessor
+
+query_engine = index.as_query_engine(
+    similarity_top_k=20,
+    node_postprocessors=[EMeansDiversityPostprocessor(top_n=4)],
+)
+```
+
+The nodes are grouped into `num_clusters` clusters (default `top_n`, clamped with a warning to the
+number of nodes); each cluster gives at most `nodes_per_cluster` nodes, its best-scored ones, and the
+result holds at most `top_n` nodes.
+
+- **Relevance** is the retriever's `NodeWithScore.score`, as for LlamaIndex rerankers: the result is
+  sorted by it, highest first, and scores are returned unchanged. If any node has no score, retrieval
+  order stands for relevance (earlier is better) and is kept.
+- **Embeddings** come from `node.embedding` when the retriever returned them, else from
+  `embedding_cache=` (an `emeans_core.EmbeddingCache`, one per embedding model), else from
+  `embed_model=` (`Settings.embed_model` when not given), which embeds each node's embed text. The
+  query is not embedded.
+- **Clustering** is cosine by default (`normalize=False` for Euclidean). `device="auto"` stays on the
+  CPU for retrieval-sized inputs; `last_fit` holds the last clustering run, with the backend that ran.
+  When there are no more nodes than clusters, no clustering runs.
+- **Metadata** (`add_metadata=True`, off by default): the kept nodes are returned as copies carrying
+  `emeans_cluster_id` (int), excluded from embeddings and LLM prompts; a key already present is left
+  as it is. Otherwise the input nodes are returned as they are.
+- **Async:** `apostprocess_nodes` embeds with the model's async method and clusters in a worker thread.
+  Both paths emit a `RERANKING` callback event.
+
 ## Bug reports
 
 Include the output of `python -m emeans_llamaindex.env --alias <any-name>`: a sanitised platform
