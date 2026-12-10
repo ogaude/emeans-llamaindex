@@ -53,14 +53,33 @@ def _loadavg() -> list[float] | None:
         return None
 
 
+def _wait_for_idle(args: argparse.Namespace) -> dict[str, Any] | None:
+    """With ``--max-load``, wait until the 1-minute load average is below it (at most ``--max-wait`` s).
+
+    Returns what happened, recorded with the measurement: seconds waited and whether the wait timed out."""
+    if args.max_load is None:
+        return None
+    start = time.monotonic()
+    while True:
+        load = _loadavg()
+        if load is None or load[0] < args.max_load:
+            return {"max_load": args.max_load, "waited_s": round(time.monotonic() - start, 1), "timed_out": False}
+        if time.monotonic() - start >= args.max_wait:
+            print(f"load {load[0]} still >= {args.max_load} after {args.max_wait} s; measuring anyway", flush=True)
+            return {"max_load": args.max_load, "waited_s": round(time.monotonic() - start, 1), "timed_out": True}
+        time.sleep(5)
+
+
 def _record(
     args: argparse.Namespace,
     manifest: dict[str, Any],
     workload: str,
     *,
     loadavg_before: list[float] | None = None,
+    load_wait: dict[str, Any] | None = None,
     **fields: Any,
 ) -> None:
+    fields["load_wait"] = load_wait
     fields["loadavg_before"] = loadavg_before
     fields["loadavg_after"] = _loadavg()
     harness.write_record(args.out, {"workload": workload, "manifest": manifest, **fields})
@@ -149,6 +168,7 @@ def _dedup_one(args: argparse.Namespace, manifest: dict[str, Any], n: int, d: in
     }
     for path, (fn, setup) in calls.items():
         params = {**_dedup_params(args, n, d, path), "noise_scale": list(data.noise)}
+        waited = _wait_for_idle(args)
         before = _loadavg()
         try:
             result, measured = harness.measure(fn, device="cpu", warmup=args.warmup, repeats=args.repeats, setup=setup)
@@ -158,10 +178,27 @@ def _dedup_one(args: argparse.Namespace, manifest: dict[str, Any], n: int, d: in
                 quality["nodes_returned"] = len(result)
             del result, report
             _record(
-                args, manifest, "dedup", params=params, quality=quality, status="ok", loadavg_before=before, **measured
+                args,
+                manifest,
+                "dedup",
+                params=params,
+                quality=quality,
+                status="ok",
+                loadavg_before=before,
+                load_wait=waited,
+                **measured,
             )
         except Exception as error:  # record failures instead of hiding them
-            _record(args, manifest, "dedup", params=params, status="error", error=_err(error), loadavg_before=before)
+            _record(
+                args,
+                manifest,
+                "dedup",
+                params=params,
+                status="error",
+                error=_err(error),
+                loadavg_before=before,
+                load_wait=waited,
+            )
 
 
 def run_dedup(args: argparse.Namespace, manifest: dict[str, Any]) -> None:
@@ -210,6 +247,7 @@ def _diversity_one(args: argparse.Namespace, manifest: dict[str, Any], n: int, d
         "note": "per-query latency; embeddings on the nodes (no embedding time)",
     }
     before = _loadavg()
+    waited = None
     try:
         # One generator per configuration: its batches do not depend on which configurations ran before.
         rng = np.random.default_rng((args.seed, n, d))
@@ -229,6 +267,8 @@ def _diversity_one(args: argparse.Namespace, manifest: dict[str, Any], n: int, d
             state["i"] += 1
             return post.postprocess_nodes(nodes)
 
+        waited = _wait_for_idle(args)
+        before = _loadavg()
         _, measured = harness.measure(one, device="cpu", warmup=5, repeats=max(args.repeats, args.queries))
         ours: list[int] = []
         plain: list[int] = []
@@ -247,10 +287,27 @@ def _diversity_one(args: argparse.Namespace, manifest: dict[str, Any], n: int, d
             "mean_score_vs_plain_top_n": float(np.mean(kept_score)),
         }
         _record(
-            args, manifest, "diversity", params=params, quality=quality, status="ok", loadavg_before=before, **measured
+            args,
+            manifest,
+            "diversity",
+            params=params,
+            quality=quality,
+            status="ok",
+            loadavg_before=before,
+            load_wait=waited,
+            **measured,
         )
     except Exception as error:
-        _record(args, manifest, "diversity", params=params, status="error", error=_err(error), loadavg_before=before)
+        _record(
+            args,
+            manifest,
+            "diversity",
+            params=params,
+            status="error",
+            error=_err(error),
+            loadavg_before=before,
+            load_wait=waited,
+        )
 
 
 def run_diversity(args: argparse.Namespace, manifest: dict[str, Any]) -> None:
@@ -296,6 +353,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument(
+        "--max-load",
+        type=float,
+        default=None,
+        help="before each measurement, wait until the 1-minute load average is below this (e.g. 2.5)",
+    )
+    parser.add_argument("--max-wait", type=float, default=1800, help="seconds to wait for --max-load at most")
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args(argv)
     if args.repeats < 5:

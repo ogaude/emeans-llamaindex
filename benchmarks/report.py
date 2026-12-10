@@ -266,7 +266,8 @@ def render(records: list[dict[str, Any]], sources: list[Path]) -> str:
         "  its thread limits and niceness. With few threads or a high niceness absolute times are pessimistic,",
         "  but the paths of one table ran under the same conditions and compare with each other. Each JSONL",
         "  record also holds the load average before and after it: coarse (it includes the benchmark's own",
-        "  threads and updates every 5 s), it flags heavy competing work only.",
+        "  threads and updates every 5 s), it flags heavy competing work only. Runs made with `--max-load` wait",
+        "  before each measurement until that load is below the limit; the wait is in each record (`load_wait`).",
         "- **Platform**: every JSONL line carries the sanitised manifest from `emeans_llamaindex.env`. Hosts are",
         "  identified by an alias only.",
     ]
