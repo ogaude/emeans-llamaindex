@@ -11,48 +11,69 @@ emeans-core's BENCHMARKS.md; GPU runs here: *not run*.
 - **Timing**: `time.perf_counter_ns`; warm-up runs are excluded, then at least 5 timed repeats (50 queries
   for the postprocessor). Tables show the median; p95 / min / stdev are in the raw JSONL.
 - **Embeddings are not included**: nodes carry precomputed vectors, built once outside the timer.
-- **Memory**: peak host RSS sampled every 5 ms during the timed runs (in the JSONL).
-- **Runs** were niced (`nice -n 19`) with `OMP_NUM_THREADS=2`, so absolute times are pessimistic; the
-  three dedup paths ran under the same conditions and compare with each other.
+- **Memory**: one extra call after the timed ones, traced with `tracemalloc` (tracing slows Python down,
+  so no timed call is traced): the peak of Python and numpy allocations above those alive before the
+  call. Native buffers that bypass those allocators (faiss's own) are not counted. The JSONL also holds
+  the process's peak resident memory during the timed calls, an upper bound for everything it holds.
+- **One table per run**: each section comes from one run of `benchmarks/run.py`, whose host line gives
+  its thread limits and niceness. With few threads or a high niceness absolute times are pessimistic,
+  but the paths of one table ran under the same conditions and compare with each other. Each JSONL
+  record also holds the load average before and after it: coarse (it includes the benchmark's own
+  threads and updates every 5 s), it flags heavy competing work only. Runs made with `--max-load` wait
+  before each measurement until that load is below the limit; the wait is in each record (`load_wait`).
 - **Platform**: every JSONL line carries the sanitised manifest from `emeans_llamaindex.env`. Hosts are
   identified by an alias only.
 
-- **dev-cpu**: Intel(R) Core(TM) Ultra 5 225 (10 cores / 10 threads, 30.6 GiB RAM, governor powersave); GPU: none used; CachyOS, kernel 7.3.8-1-cachyos; Python 3.12.13; emeans-core 0.2.5, emeans-llamaindex 0.1.0, faiss-cpu 1.16.1, llama-index-core 0.14.26, numpy 2.5.5; BLAS scipy-openblas; MKL_NUM_THREADS=2, OMP_NUM_THREADS=2, OPENBLAS_NUM_THREADS=2; git d0c5226fcd
-
 ## Dedup: overhead of the LlamaIndex step
 
-Synthetic vectors (`synthetic-v1` from emeans-core: unit Gaussian rows, 10% injected noisy copies with
-cosine about 0.94-0.995), default settings (threshold 0.92, `num_clusters=round(sqrt(n))`,
+- **dev-cpu** (run started 2026-12-10T20:44:07Z): Intel(R) Core(TM) Ultra 5 225 (10 cores / 10 threads, 30.6 GiB RAM, governor powersave); GPU: none used; CachyOS, kernel 7.3.8-1-cachyos; Python 3.12.13; emeans-core 0.2.5, emeans-llamaindex 0.1.0, faiss-cpu 1.16.1, llama-index-core 0.14.26, numpy 2.5.5; BLAS scipy-openblas; MKL_NUM_THREADS=2, OMP_NUM_THREADS=2, OPENBLAS_NUM_THREADS=2; niceness 19; git 5908d04d68
+
+Synthetic vectors (`synthetic-v1` from emeans-core: unit Gaussian rows, 10% injected noisy copies
+with cosine about 0.94-0.995), default settings (threshold 0.92, `num_clusters=round(sqrt(n))`,
 `neighbor_clusters=2`, `max_cluster_size=4096`, keep first), `device="cpu"`. `TextNode`s carry the
-vectors as `embedding` lists. Median end-to-end time per call:
+vectors as `embedding` lists. The pipeline's cache is cleared before each call, outside the timer.
+Median end-to-end time per call:
 
 | n | d | `emeans_core.dedup` on the matrix | `EMeansDedupTransformation` on nodes | in `IngestionPipeline.run` | precision | recall |
 |---|---|---|---|---|---|---|
-| 10,000 | 384 | 377.7 ms | 571.2 ms | 822.7 ms | 100.0% | 99.7% |
-| 10,000 | 768 | 777.2 ms | 1.06 s | 1.40 s | 100.0% | 99.7% |
-| 100,000 | 384 | 2.36 s | 3.83 s | 6.33 s | 100.0% | 99.3% |
-| 100,000 | 768 | 4.42 s | 6.89 s | 11.25 s | 100.0% | 99.6% |
+| 10,000 | 384 | 382.2 ms | 563.1 ms | 719.4 ms | 100.0% | 99.7% |
+| 10,000 | 768 | 758.6 ms | 1.02 s | 1.31 s | 100.0% | 99.7% |
+| 100,000 | 384 | 2.29 s | 4.02 s | 5.94 s | 100.0% | 99.3% |
+| 100,000 | 768 | 4.32 s | 7.12 s | 10.48 s | 100.0% | 99.6% |
 
-The difference between the first two columns is this package's work: reading the `embedding` lists into
-a matrix and building the returned node list (with the default `add_metadata=True`, a copy of each kept
-node carrying its cluster id and duplicate counts). The pipeline column adds `IngestionPipeline`'s own
-work (its default in-memory cache stores one entry per run; this step never reuses it).
+Peak Python and numpy allocations during one call, above those alive before it (MiB, `tracemalloc`,
+measured in an extra untimed call; faiss's own native buffers are not counted):
+
+| n | d | `emeans_core.dedup` on the matrix | `EMeansDedupTransformation` on nodes | in `IngestionPipeline.run` |
+|---|---|---|---|---|
+| 10,000 | 384 | 19 | 34 | 50 |
+| 10,000 | 768 | 38 | 67 | 77 |
+| 100,000 | 384 | 172 | 320 | 506 |
+| 100,000 | 768 | 326 | 621 | 770 |
+
+The difference between the first two columns is this package's work: reading the `embedding`
+lists into a matrix and building the returned node list (with the default `add_metadata=True`, a
+copy of each kept node carrying its cluster id and duplicate counts). The pipeline column adds
+`IngestionPipeline`'s own work, mostly its default in-memory cache storing one entry per run, which
+this step never reuses.
 
 ## Diversity postprocessor
 
-Retrieved nodes around 5 topics; the query leans towards one of them, so the plain `top_n` best-scored
-nodes mostly come from that topic. `top_n=4`, CPU, embeddings on the nodes. Latency is the median per
-`postprocess_nodes` call over 50 queries (p95 in parentheses); topics covered and the kept nodes' mean
-score relative to the plain `top_n` are averaged over the same queries.
+- **dev-cpu** (run started 2026-12-10T20:44:07Z): Intel(R) Core(TM) Ultra 5 225 (10 cores / 10 threads, 30.6 GiB RAM, governor powersave); GPU: none used; CachyOS, kernel 7.3.8-1-cachyos; Python 3.12.13; emeans-core 0.2.5, emeans-llamaindex 0.1.0, faiss-cpu 1.16.1, llama-index-core 0.14.26, numpy 2.5.5; BLAS scipy-openblas; MKL_NUM_THREADS=2, OMP_NUM_THREADS=2, OPENBLAS_NUM_THREADS=2; niceness 19; git 5908d04d68
+
+Retrieved nodes around 5 topics; the query leans towards one of them, so the plain `top_n`
+best-scored nodes mostly come from that topic. `top_n=4`, CPU, embeddings on the nodes. Latency is
+the median per `postprocess_nodes` call over 50 queries (p95 in parentheses); topics covered and the
+kept nodes' mean score relative to the plain `top_n` are averaged over the same queries.
 
 | nodes | d | latency | topics covered (of 4 kept) | plain top-4 | mean score vs plain top-4 |
 |---|---|---|---|---|---|
-| 20 | 384 | 5.7 ms (6.4 ms) | 3.94 | 1.52 | 46% |
-| 20 | 768 | 6.3 ms (8.1 ms) | 3.98 | 1.34 | 42% |
-| 50 | 384 | 6.9 ms (7.7 ms) | 3.98 | 1.00 | 40% |
-| 50 | 768 | 8.0 ms (9.2 ms) | 4.00 | 1.02 | 38% |
-| 100 | 384 | 8.0 ms (9.0 ms) | 4.00 | 1.00 | 41% |
-| 100 | 768 | 9.1 ms (10.1 ms) | 4.00 | 1.00 | 39% |
+| 20 | 384 | 5.6 ms (6.2 ms) | 3.96 | 1.40 | 46% |
+| 20 | 768 | 6.1 ms (6.9 ms) | 3.98 | 1.64 | 49% |
+| 50 | 384 | 7.0 ms (8.0 ms) | 4.00 | 1.02 | 41% |
+| 50 | 768 | 7.9 ms (8.6 ms) | 4.00 | 1.02 | 38% |
+| 100 | 384 | 7.6 ms (8.5 ms) | 4.00 | 1.00 | 40% |
+| 100 | 768 | 9.3 ms (10.3 ms) | 4.00 | 1.00 | 39% |
 
-Diversity has a relevance cost on this data: the nodes kept from other topics score lower against the
-query than the plain top-4. How much depends on how far the topics are from the query.
+Diversity has a relevance cost on this data: the nodes kept from other topics score lower against
+the query than the plain top-4. How much depends on how far the topics are from the query.
