@@ -7,6 +7,17 @@ the minor version.
 
 ## [Unreleased]
 
+### Changed
+
+- Requires `emeans-core>=0.2.6,<0.3` (was `>=0.2.5,<0.3`), also for `[rocm]`.
+
+### Fixed
+
+- `EMeansDedupTransformation` could keep exact copies at `threshold=1.0` (or within about 1e-6 of it) when
+  one value dominates the vector, within a batch and against a reference (`ReferenceVectors` or a vector
+  store): normalising such a vector leaves its norm slightly below 1. Fixed by emeans-core 0.2.6. The score
+  reported for such a copy can be below the threshold, by up to about 2e-6.
+
 ## [0.1.0] - 2026-12-11
 
 First release.

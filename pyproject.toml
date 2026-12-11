@@ -37,7 +37,7 @@ classifiers = [
 # The clustering backend and the duplicate check come from emeans-core (numpy, faiss-cpu).
 dependencies = [
     "llama-index-core>=0.14.0,<0.15",
-    "emeans-core>=0.2.5,<0.3",
+    "emeans-core>=0.2.6,<0.3",
     "numpy>=2.0,<3",
 ]
 
@@ -45,7 +45,7 @@ dependencies = [
 # AMD GPUs: emeans-core's own extra, which chooses the GPU engine and its version. It does not
 # install torch: install a ROCm build of torch first (see README). There is no torch extra: pip would
 # take the PyPI (CUDA) wheel.
-rocm = ["emeans-core[rocm]>=0.2.5,<0.3"]
+rocm = ["emeans-core[rocm]>=0.2.6,<0.3"]
 
 [project.urls]
 Source = "https://github.com/ogaude/emeans-llamaindex"

@@ -558,16 +558,16 @@ wheels = [
 
 [[package]]
 name = "emeans-core"
-version = "0.2.5"
+version = "0.2.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "faiss-cpu" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c7/3a/bd25509fa1063bec33c352715abfaf6b12b6807a10c0746daca41b3be640/emeans_core-0.2.5.tar.gz", hash = "sha256:4bd1227951fe54b1d511e2deeb168500d4177c71ffd0268a3170f7c13220d782", size = 192910, upload-time = "2026-12-09T14:43:19.821Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/dc/8c/288e8fff5979e241e9f49d02479301a88c00194b86ea9113ca370fb26090/emeans_core-0.2.6.tar.gz", hash = "sha256:2ca344a551c3ab4a5a5cf66d5c8d28ae306fcac62d7a9d9c39eebc403a178e46", size = 210219, upload-time = "2026-12-11T15:29:38.009Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a1/02/6041d8bd1f413ce31d81cb7ca12c17326d2df5d6ea073335e5bd1f59d106/emeans_core-0.2.5-py3-none-any.whl", hash = "sha256:01a8ec771d98acc0adac8b41222a4c1e81be6f6c1b612b2f0b536a00cd25f36b", size = 106175, upload-time = "2026-12-09T14:43:18.26Z" },
+    { url = "https://files.pythonhosted.org/packages/4e/ad/8ac39f7f995082a78804c87e7244ca47cb06bf12f35c15f148448b5f633d/emeans_core-0.2.6-py3-none-any.whl", hash = "sha256:0a129aebd65693e960878ec54089e51090e82f68265122d14149dcb3c1e0463e", size = 109640, upload-time = "2026-12-11T15:29:36.368Z" },
 ]
 
 [package.optional-dependencies]
@@ -609,8 +609,8 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "emeans-core", specifier = ">=0.2.5,<0.3" },
-    { name = "emeans-core", extras = ["rocm"], marker = "extra == 'rocm'", specifier = ">=0.2.5,<0.3" },
+    { name = "emeans-core", specifier = ">=0.2.6,<0.3" },
+    { name = "emeans-core", extras = ["rocm"], marker = "extra == 'rocm'", specifier = ">=0.2.6,<0.3" },
     { name = "llama-index-core", specifier = ">=0.14.0,<0.15" },
     { name = "numpy", specifier = ">=2.0,<3" },
 ]
