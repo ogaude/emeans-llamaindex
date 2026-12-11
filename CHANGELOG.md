@@ -26,7 +26,7 @@ First release.
   `NodeWithScore.score`, or retrieval order when a score is missing or NaN. Embeddings come from the
   nodes, an `EmbeddingCache` or an embedding model, and only when clustering can change the result
   or its labels are wanted as metadata; model vectors are checked before caching. With cosine, all-zero
-  vectors form one group of their own, and a cached one is asked for again once. Optional `emeans_query_cluster_id` metadata (separate from dedup's `emeans_cluster_id`), settings
+  vectors are not clustered but form one group of their own. Optional `emeans_query_cluster_id` metadata (separate from dedup's `emeans_cluster_id`), settings
   validated on assignment, sync and async paths.
 - CPU benchmarks (`benchmarks/`, `BENCHMARKS.md`): the dedup step's overhead over `emeans_core.dedup`,
   alone and in an `IngestionPipeline`, and the postprocessor's latency and topic coverage. A test runs

@@ -119,10 +119,8 @@ a cluster, and the result can then hold fewer than `top_n`.
   `embed_model=` (`Settings.embed_model` when not given), which embeds each node's embed text. Give
   the model the index was built with: vectors from two models are not comparable, and a warning says
   so when stored embeddings are mixed with ones made from `Settings.embed_model`. Vectors from the model
-  are checked together with the other nodes' vectors (dimensions, finite values) before they are cached.
-  With cosine, an all-zero vector found in the cache is asked for again once per postprocessor, in case
-  it was a passing fault of the model; if the model fails then, the cached one is used. The query is not
-  embedded.
+  are checked together with the other nodes' vectors (dimensions, finite values) before they are cached. The
+  query is not embedded.
 - **No clustering, no embedding:** with no more nodes than clusters, or a single cluster, nothing is
   clustered and no node is embedded. The same holds, unless `add_metadata` is on (it needs the cluster
   labels), when clusters cannot change the result: `fill` returns every node anyway, or no cluster can
@@ -133,10 +131,11 @@ a cluster, and the result can then hold fewer than `top_n`.
   as many clusters as nodes every node is its own cluster, which turns diversity off: keep
   `num_clusters` (or `top_n`) well below `similarity_top_k`.
 - **Clustering** is cosine by default (`normalize=False` for Euclidean). `device="auto"` stays on the
-  CPU for retrieval-sized inputs. With cosine, an all-zero embedding has no direction: such nodes are
-  left out of the clustering and together form one extra cluster, which competes for a place by score
-  like the others, so a well-scored one can take the place of a topic (a warning names them, once each,
-  up to 100 per process). With `normalize=False` zero is a point like any other.
+  CPU for retrieval-sized inputs. With cosine, an all-zero embedding has no direction: when clustering
+  runs, such nodes are left out of it and together form one extra cluster, which competes for a place by
+  score like the others, so a well-scored one can take the place of a topic. A warning names them, once
+  each, up to 100 per process. An all-zero vector from the model is cached like any other; clear the
+  cache if it was a passing fault. With `normalize=False` zero is a point like any other.
 - **`last_fit`** holds the last call's clustering run, with the backend that ran, or None when that call
   did not cluster or failed. Its labels and scores cover the clustered nodes only: nodes left out for an
   all-zero embedding have no entry. Concurrent calls on one instance overwrite it.

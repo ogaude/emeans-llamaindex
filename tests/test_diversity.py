@@ -510,22 +510,16 @@ def test_no_embedding_when_every_node_is_returned() -> None:
 
 
 @pytest.mark.parametrize("normalize", [True, False])
-def test_cached_zero_vector_is_asked_for_again_only_in_cosine(normalize: bool) -> None:
+def test_zero_vector_from_the_model_is_cached_like_any_other(normalize: bool) -> None:
     x = three_topics()
-    nodes = scored(None, n=12)
-    texts = [n.node.get_content(metadata_mode=MetadataMode.EMBED) for n in nodes]
-    table = {t: v.tolist() for t, v in zip(texts, x)}
-    cache = EmbeddingCache()
-    faulty = KeyedEmbedding(table={**table, texts[4]: [0.0] * x.shape[1]})
-    EMeansDiversityPostprocessor(
-        device="cpu", normalize=normalize, embed_model=faulty, embedding_cache=cache
-    ).postprocess_nodes(nodes)
-    recovered = KeyedEmbedding(table=table)
-    EMeansDiversityPostprocessor(
-        device="cpu", normalize=normalize, embed_model=recovered, embedding_cache=cache
-    ).postprocess_nodes(nodes)
-    assert recovered.texts == ([texts[4]] if normalize else [])
-    assert len(cache) == 12
+    texts = [n.node.get_content(metadata_mode=MetadataMode.EMBED) for n in scored(x)]
+    model = KeyedEmbedding(table={**{t: v.tolist() for t, v in zip(texts, x)}, texts[4]: [0.0] * x.shape[1]})
+    post = EMeansDiversityPostprocessor(
+        device="cpu", normalize=normalize, embed_model=model, embedding_cache=EmbeddingCache()
+    )
+    for _ in range(2):
+        assert len(post.postprocess_nodes(scored(None, n=12))) == 3
+    assert model.texts == texts  # a permanent zero (an empty text, say) costs one model call, not one per query
 
 
 def test_mixed_dimensions_name_the_nodes() -> None:
@@ -560,64 +554,15 @@ def test_add_metadata_embeds_even_when_clusters_cannot_change_the_result() -> No
         assert len(model.texts) == embedded
 
 
-@pytest.mark.parametrize("cached_by", ["cosine", "euclidean"])
-def test_cached_zero_vector_is_asked_for_again_once(cached_by: str) -> None:
-    x = three_topics()
-    texts = [n.node.get_content(metadata_mode=MetadataMode.EMBED) for n in scored(x)]
-    model = KeyedEmbedding(table={**{t: v.tolist() for t, v in zip(texts, x)}, texts[4]: [0.0] * x.shape[1]})
-    cache = EmbeddingCache()
-    EMeansDiversityPostprocessor(
-        device="cpu", normalize=cached_by == "cosine", embed_model=model, embedding_cache=cache
-    ).postprocess_nodes(scored(None, n=12))
-    post = EMeansDiversityPostprocessor(device="cpu", embed_model=model, embedding_cache=cache)
-    asked = []
-    for _ in range(3):
-        before = len(model.texts)
-        post.postprocess_nodes(scored(None, n=12))
-        asked.append(model.texts[before:])
-    assert asked == [[texts[4]], [], []]  # a permanent zero costs one more call, not one per query
-
-
-@pytest.mark.parametrize("use_async", [False, True])
-async def test_failed_retry_of_a_cached_zero_uses_the_cache(use_async: bool) -> None:
-    class Down(KeyedEmbedding):
-        def _vector(self, text: str) -> list[float]:
-            msg = "model down"
-            raise RuntimeError(msg)
-
-    x = three_topics()
-    x[4] = 0.0
-    texts = [n.node.get_content(metadata_mode=MetadataMode.EMBED) for n in scored(x)]
-
-    async def run(cache: EmbeddingCache) -> list[NodeWithScore]:
-        post = EMeansDiversityPostprocessor(top_n=3, device="cpu", embed_model=Down(), embedding_cache=cache)
-        nodes = scored(None, n=12)
-        return await post.apostprocess_nodes(nodes) if use_async else post.postprocess_nodes(nodes)
-
-    cache = EmbeddingCache()
-    cache.put_many(texts, x.tolist())
-    assert len(await run(cache)) == 3
-    partial = EmbeddingCache()
-    partial.put_many(texts[:11], x[:11].tolist())
-    with pytest.raises(RuntimeError, match="model down"):  # node-11 has no vector at all
-        await run(partial)
-
-
-def test_zero_nodes_are_one_group_without_clustering(caplog: pytest.LogCaptureFixture) -> None:
+def test_zero_nodes_do_not_change_the_plain_top_n(caplog: pytest.LogCaptureFixture) -> None:
     x = three_topics()[[0, 4, 8, 1]]
-    x[:2] = 0.0
-
-    def kept(**kwargs: Any) -> list[str]:
-        post = EMeansDiversityPostprocessor(top_n=4, device="cpu", **kwargs)
-        out = post.postprocess_nodes(scored(x))
+    x[3] = 0.0
+    nodes = scored(x, [0.9, 0.8, 0.7, 0.1])
+    for kwargs in ({"num_clusters": 1}, {"num_clusters": 4}, {"num_clusters": 4, "fill": False}):
+        post = EMeansDiversityPostprocessor(top_n=3, device="cpu", **kwargs)
+        assert [n.node.node_id for n in post.postprocess_nodes(nodes)] == ["node-0", "node-1", "node-2"]
         assert post.last_fit is None
-        return [n.node.node_id for n in out]
-
-    assert kept(fill=False, normalize=False) == ["node-0", "node-1", "node-2", "node-3"]
-    assert "all-zero" not in caplog.text
-    assert kept(fill=False) == ["node-0", "node-2", "node-3"]
-    assert "node-0" in caplog.text and "node-1" in caplog.text
-    assert len(kept()) == 4
+    assert "node-3" in caplog.text
 
 
 def test_zero_warning_when_every_node_is_returned(caplog: pytest.LogCaptureFixture) -> None:
@@ -625,21 +570,3 @@ def test_zero_warning_when_every_node_is_returned(caplog: pytest.LogCaptureFixtu
     x[3] = 0.0
     out = EMeansDiversityPostprocessor(top_n=10, num_clusters=3, device="cpu").postprocess_nodes(scored(x))
     assert len(out) == 8 and "'node-3' has an all-zero embedding" in caplog.text
-
-
-def test_cached_zero_without_a_usable_default_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    class NoModel:
-        @property
-        def embed_model(self) -> Any:
-            msg = "no default model"
-            raise ValueError(msg)
-
-    monkeypatch.setattr(diversity_module, "Settings", NoModel())
-    x = three_topics()
-    x[4] = 0.0
-    cache = EmbeddingCache()
-    cache.put_many([n.node.get_content(metadata_mode=MetadataMode.EMBED) for n in scored(x)], x.tolist())
-    post = EMeansDiversityPostprocessor(top_n=3, device="cpu", embedding_cache=cache)
-    assert len(post.postprocess_nodes(scored(None, n=12))) == 3  # everything needed is in the cache
-    with pytest.raises(ValueError, match="no default model"):
-        post.postprocess_nodes(scored(None, n=13))
