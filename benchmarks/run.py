@@ -239,6 +239,7 @@ def _diversity_one(args: argparse.Namespace, manifest: dict[str, Any], n: int, d
         "top_n": top_n,
         "num_clusters": top_n,
         "nodes_per_cluster": defaults["nodes_per_cluster"],
+        "fill": defaults["fill"],
         "normalize": defaults["normalize"],
         "seed": defaults["seed"],
         "data_seed": [args.seed, n, d],

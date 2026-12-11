@@ -3,13 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
-from emeans_core import DEFAULT_GPU_THRESHOLD, EmbeddingCache, FitOutput, as_matrix, clamp_k, fit, l2_normalize
+from emeans_core import (
+    DEFAULT_GPU_THRESHOLD,
+    EmbeddingCache,
+    FitOutput,
+    as_matrix,
+    clamp_k,
+    fit,
+    l2_normalize,
+    warn_once,
+)
 from llama_index.core.base.embeddings.base import BaseEmbedding
-from llama_index.core.bridge.pydantic import Field, PrivateAttr, field_validator
+from llama_index.core.bridge.pydantic import ConfigDict, Field, PrivateAttr, field_validator
 from llama_index.core.callbacks import CBEventType, EventPayload
 from llama_index.core.postprocessor.types import BaseNodePostprocessor
 from llama_index.core.schema import NodeWithScore, QueryBundle
@@ -17,26 +28,49 @@ from llama_index.core.settings import Settings
 
 from emeans_llamaindex._nodes import annotated, check_count, embed_text
 
-__all__ = ["CLUSTER_KEY", "EMeansDiversityPostprocessor"]
+__all__ = ["QUERY_CLUSTER_KEY", "EMeansDiversityPostprocessor"]
 
-CLUSTER_KEY = "emeans_cluster_id"
-"""int: the node's cluster among the retrieved nodes (with ``add_metadata=True``)."""
+QUERY_CLUSTER_KEY = "emeans_query_cluster_id"
+"""int: the node's cluster among this query's retrieved nodes (with ``add_metadata=True``).
+
+Distinct from ``emeans_cluster_id``, which ``EMeansDedupTransformation`` records at ingestion: both can
+be present on a node and mean different things."""
 
 _OWNER = "EMeansDiversityPostprocessor"
+
+MAX_ZERO_NAMED = 100
+"""At most this many nodes with an all-zero embedding are named in warnings, per process."""
+
+_zero_named: set[str] = set()
 
 
 class EMeansDiversityPostprocessor(BaseNodePostprocessor):
     """Cluster the retrieved nodes and keep the best-scored ones from different clusters.
 
-    The nodes are grouped into ``num_clusters`` clusters (default ``top_n``) by their embeddings; each
-    cluster contributes at most ``nodes_per_cluster`` nodes, its best-scored ones, and the result holds
-    at most ``top_n`` nodes. Relevance is the retriever's ``NodeWithScore.score``: the result is sorted
-    by it, highest first, and scores are returned unchanged. If any node has no score, retrieval order
-    stands for relevance instead (earlier is better) and is kept in the result.
+    The nodes are grouped into ``num_clusters`` clusters (default ``top_n``) by their embeddings. Each
+    cluster first contributes up to ``nodes_per_cluster`` nodes, its best-scored ones; if that gives fewer
+    than ``top_n`` nodes (some clusters were empty or small), the result is filled up to ``top_n`` in
+    rounds: each round takes the best remaining node of every cluster that has one, best-scored first. So
+    the result holds ``min(top_n, len(nodes))`` nodes, spread over the clusters as evenly as their sizes
+    allow. With ``fill=False`` a cluster never contributes more than ``nodes_per_cluster`` nodes, and the
+    result can hold fewer.
+
+    Relevance is the retriever's ``NodeWithScore.score``: the result is sorted by it, highest first, and
+    scores are returned unchanged (infinite scores sort as such). If any node has no score, or a NaN
+    score, retrieval order stands for relevance instead (earlier is better) and is kept in the result.
 
     Embeddings come from ``node.embedding`` when the retriever returned them, else from
     ``embedding_cache``, else from ``embed_model`` (``Settings.embed_model`` when not given), which
-    embeds each node's embed text. The query is not embedded.
+    embeds each node's embed text; give the model the index was built with. Nodes are embedded only when
+    clusters can change the result (and ``add_metadata`` is off): not with no more nodes than clusters,
+    a single cluster, or a ``nodes_per_cluster`` no cluster can reach before ``top_n`` is met. The query
+    is not embedded. With ``normalize=True`` an all-zero embedding has no direction: such nodes are left
+    out of the clustering and together form one extra cluster (a warning names them, once each, up to 100
+    per process). With ``normalize=False`` zero is a point like any other.
+
+    A call reads its settings once, at its start (``Settings.embed_model`` when it is needed).
+    ``last_fit`` describes the last call on this instance (None when it did not cluster or failed);
+    concurrent calls overwrite it.
 
     Example:
         .. code-block:: python
@@ -49,10 +83,13 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
             )
     """
 
+    model_config = ConfigDict(validate_assignment=True)
+
     embed_model: BaseEmbedding | None = Field(
         default=None,
         exclude=True,
-        description="Embeds nodes returned without an embedding. None: Settings.embed_model, resolved when needed.",
+        description="Embeds nodes returned without an embedding; use the index's model. None: "
+        "Settings.embed_model, resolved when needed.",
     )
     embedding_cache: EmbeddingCache | None = Field(
         default=None,
@@ -60,19 +97,31 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
         description="Optional cache of node embeddings by embed text, so that nodes seen in earlier queries are "
         "not embedded again. Use one cache per embedding model.",
     )
-    top_n: int = Field(default=3, description="Maximum number of nodes returned.")
+    top_n: int = Field(
+        default=3, description="Number of nodes returned (fewer when fewer were retrieved, or with fill=False)."
+    )
     num_clusters: int | None = Field(
         default=None,
-        description="Number of clusters; None uses top_n. Clamped (with a warning) to the number of nodes.",
+        description="Number of clusters; None uses top_n. Clamped (with a warning) to the number of nodes: "
+        "with as many clusters as nodes, every node is its own cluster and the result is the plain top_n.",
     )
-    nodes_per_cluster: int = Field(default=1, description="Maximum nodes kept from one cluster.")
+    nodes_per_cluster: int = Field(
+        default=1,
+        description="Nodes a cluster contributes before the result is filled up to top_n (with fill=False: the "
+        "most a cluster contributes).",
+    )
+    fill: bool = Field(
+        default=True,
+        description="Fill the result up to top_n, one more node per cluster at a time, when the clusters give fewer. "
+        "False: never more than nodes_per_cluster nodes per cluster, so the result can hold fewer than top_n.",
+    )
     normalize: bool = Field(
         default=True, description="L2-normalise embeddings before clustering (cosine geometry); False: Euclidean."
     )
     add_metadata: bool = Field(
         default=False,
-        description="Return copies of the kept nodes with emeans_cluster_id in their metadata, excluded from "
-        "embeddings and LLM prompts (existing keys kept).",
+        description="Return copies of the kept nodes with emeans_query_cluster_id in their metadata, excluded "
+        "from embeddings and LLM prompts (existing keys kept).",
     )
     seed: int = Field(default=1234, description="e-means seed.")
     device: Literal["auto", "cpu", "gpu", "rocm", "cuda"] = Field(
@@ -116,102 +165,198 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
             raise ValueError(msg)
         return value
 
+    @field_validator("nepochs")
+    @classmethod
+    def _positive_finite_or_none(cls, value: float | None) -> float | None:
+        if value is not None and not (math.isfinite(value) and value > 0):
+            msg = f"must be a positive finite number or None, got {value}"
+            raise ValueError(msg)
+        return value
+
+    @field_validator("seed")
+    @classmethod
+    def _seed_range(cls, value: int) -> int:
+        if not 0 <= value < 2**32:
+            msg = f"must be in [0, 2**32 - 1], got {value}"
+            raise ValueError(msg)
+        return value
+
+    @field_validator("gpu_threshold")
+    @classmethod
+    def _non_negative(cls, value: float) -> float:
+        if math.isnan(value) or value < 0:
+            msg = f"must be >= 0, got {value}"
+            raise ValueError(msg)
+        return value
+
     @property
     def last_fit(self) -> FitOutput | None:
-        """The clustering run of the last call that clustered (backend in ``backend`` and ``info``)."""
+        """The clustering run of the last call (backend in ``backend`` and ``info``); None when that call did
+        not cluster. Concurrent calls on one instance overwrite it."""
         return self._last_fit
 
     # ------------------------------------------------------------------ embeddings
 
-    def _model(self) -> BaseEmbedding:
-        return self.embed_model if self.embed_model is not None else Settings.embed_model
-
-    def _plan(self, nodes: Sequence[NodeWithScore]) -> tuple[list[Any], list[int], list[str]]:
-        """Known vectors (from the nodes, then the cache), the indexes still missing, and their embed texts."""
+    @staticmethod
+    def _plan(nodes: Sequence[NodeWithScore], call: _Call) -> _Pending:
+        """Known vectors (from the nodes, then the cache), and what is still to embed, with which model."""
         vectors: list[Any] = [n.node.embedding for n in nodes]
         missing = [i for i, v in enumerate(vectors) if v is None]
+        carried = len(nodes) - len(missing)
         texts = [embed_text(nodes[i].node) for i in missing]
-        if missing and self.embedding_cache is not None:
-            cached = self.embedding_cache.get_many(texts)
+        if missing and call.embedding_cache is not None:
+            cached = call.embedding_cache.get_many(texts)
             for i, vector in zip(missing, cached, strict=True):
                 vectors[i] = vector
             texts = [t for i, t in zip(missing, texts, strict=True) if vectors[i] is None]
             missing = [i for i in missing if vectors[i] is None]
-        return vectors, missing, texts
+        if not missing:
+            return _Pending(vectors, missing, texts, None)
+        model = call.embed_model if call.embed_model is not None else Settings.embed_model
+        if carried and call.embed_model is None:
+            name = f"{type(model).__name__}({model.model_name})"
+            warn_once(
+                f"diversity:mixed-embeddings:{name}",
+                "%s: some retrieved nodes carry embeddings and others are embedded here with Settings.embed_model, "
+                "%s; if that is not the model the index was built with, give embed_model= (vectors from two models "
+                "are not comparable)",
+                _OWNER,
+                name,
+            )
+        return _Pending(vectors, missing, texts, model)
 
-    def _fill(self, vectors: list[Any], missing: list[int], texts: list[str], computed: Sequence[Any]) -> None:
-        check_count(computed, len(missing))
-        for i, vector in zip(missing, computed, strict=True):
+    @staticmethod
+    def _matrix(nodes: Sequence[NodeWithScore], pending: _Pending, computed: Sequence[Any], call: _Call) -> np.ndarray:
+        """Every node's vector as one checked matrix; ``computed`` fills the missing rows.
+
+        All rows are checked together (dimensions and finiteness, naming the node) before the computed ones
+        are cached: a bad answer from the model must fail this call, not every later one."""
+        check_count(computed, len(pending.missing))
+        vectors = list(pending.vectors)
+        for i, vector in zip(pending.missing, computed, strict=True):
             vectors[i] = vector
-        if self.embedding_cache is not None and missing:
-            self.embedding_cache.put_many(texts, computed)
-
-    def _vectors(self, nodes: Sequence[NodeWithScore]) -> list[Any]:
-        vectors, missing, texts = self._plan(nodes)
-        if missing:
-            self._fill(vectors, missing, texts, self._model().get_text_embedding_batch(texts))
-        return vectors
-
-    async def _avectors(self, nodes: Sequence[NodeWithScore]) -> list[Any]:
-        vectors, missing, texts = self._plan(nodes)
-        if missing:
-            self._fill(vectors, missing, texts, await self._model().aget_text_embedding_batch(texts))
-        return vectors
+        x = as_matrix(vectors, ids=[nws.node.node_id for nws in nodes])
+        if pending.missing and call.embedding_cache is not None:
+            call.embedding_cache.put_many(pending.texts, computed)
+        return x
 
     # ------------------------------------------------------------------ selection
 
-    def _labels(self, rows: list[Any], nodes: Sequence[NodeWithScore]) -> np.ndarray:
-        n = len(nodes)
+    def _plan_call(self, n: int) -> _Call:
+        """The settings of one call, read once, so that a reassignment during the call cannot change it."""
         k = min(self.top_n, n) if self.num_clusters is None else clamp_k(self.num_clusters, n, what=_OWNER)
-        x = as_matrix(rows, ids=[nws.node.node_id for nws in nodes])  # checks dimensions and finiteness
-        if k == n:
-            return np.arange(n)  # every node is its own cluster: no clustering needed
-        if k == 1:
-            return np.zeros(n, dtype=np.int64)
-        data = l2_normalize(x) if self.normalize else x
-        result = fit(
-            data,
-            k,
-            spherical=self.normalize,
-            seed=self.seed,
-            device=self.device,
-            precision=self.precision,
-            nepochs=self.nepochs,
-            gpu_threshold=self.gpu_threshold,
-            init=self.init,
+        target = min(self.top_n, n)
+        # Clusters change the result only with 1 < k < n, and only when a cluster can reach its cap before
+        # the target is met (or the labels are wanted as metadata).
+        cluster = 1 < k < n and (self.add_metadata or self.nodes_per_cluster < target)
+        return _Call(
+            k=k,
+            target=target,
+            top_n=self.top_n,
+            nodes_per_cluster=self.nodes_per_cluster,
+            fill=self.fill,
+            add_metadata=self.add_metadata,
+            cluster=cluster,
+            embed_model=self.embed_model,
+            embedding_cache=self.embedding_cache,
+            normalize=self.normalize,
+            fit_options={
+                "seed": self.seed,
+                "device": self.device,
+                "precision": self.precision,
+                "nepochs": self.nepochs,
+                "gpu_threshold": self.gpu_threshold,
+                "init": self.init,
+            },
         )
-        self._last_fit = result
-        return np.asarray(result.labels)
 
-    def _select(self, nodes: Sequence[NodeWithScore], rows: list[Any]) -> list[NodeWithScore]:
-        labels = self._labels(rows, nodes)
-        by_score = all(nws.score is not None for nws in nodes)
-        # Best first: by score (ties in retrieval order), or retrieval order when a score is missing.
-        order = (
-            sorted(range(len(nodes)), key=lambda i: -float(nodes[i].score or 0.0)) if by_score else range(len(nodes))
-        )
-        taken: dict[int, int] = {}
-        keep: list[int] = []
+    @staticmethod
+    def _check_given(nodes: Sequence[NodeWithScore]) -> None:
+        """Check the embeddings the nodes carry (dimensions, finiteness) when no clustering runs, so a bad
+        stored vector fails the same way whatever the number of retrieved nodes. No model call."""
+        given = [(nws.node.node_id, nws.node.embedding) for nws in nodes if nws.node.embedding is not None]
+        if given:
+            as_matrix([vector for _, vector in given], ids=[node_id for node_id, _ in given])
+
+    @staticmethod
+    def _labels(
+        x: np.ndarray | None, nodes: Sequence[NodeWithScore], call: _Call
+    ) -> tuple[np.ndarray, FitOutput | None]:
+        """Cluster labels, and the clustering run if there was one. In cosine geometry, nodes with an
+        all-zero embedding share one label beyond the clusters, and only the other rows are clustered."""
+        n = len(nodes)
+        if not call.cluster:
+            # One cluster, one node per cluster, or a cap no cluster can reach: labels do not matter.
+            return (np.zeros(n, dtype=np.int64) if call.k == 1 else np.arange(n)), None
+        if x is None:
+            msg = "internal error: clustering needs the node embeddings"
+            raise RuntimeError(msg)
+        labels = np.full(n, call.k, dtype=np.int64)
+        keep = np.arange(n)
+        if call.normalize:
+            zero = ~np.any(x, axis=1)
+            _warn_zero([nodes[int(i)].node.node_id for i in np.flatnonzero(zero)])
+            keep = np.flatnonzero(~zero)
+        k = min(call.k, len(keep))
+        if k <= 1 or k == len(keep):
+            labels[keep] = 0 if k <= 1 else np.arange(len(keep))
+            return labels, None
+        data = l2_normalize(x[keep]) if call.normalize else x
+        result = fit(data, k, spherical=call.normalize, **call.fit_options)
+        labels[keep] = np.asarray(result.labels)
+        return labels, result
+
+    @staticmethod
+    def _order(nodes: Sequence[NodeWithScore]) -> list[int]:
+        """Best first: by score (ties in retrieval order; infinite scores sort as such), or retrieval order
+        when a score is missing or NaN."""
+        scores = [nws.score for nws in nodes]
+        if all(s is not None and not math.isnan(s) for s in scores):
+            return sorted(range(len(nodes)), key=lambda i: -float(scores[i]))  # type: ignore[arg-type]
+        return list(range(len(nodes)))
+
+    def _select(
+        self, nodes: Sequence[NodeWithScore], x: np.ndarray | None, call: _Call
+    ) -> tuple[list[NodeWithScore], FitOutput | None]:
+        """The kept nodes, best first, and the clustering run if there was one."""
+        labels, fitted = self._labels(x, nodes, call)
+        order = self._order(nodes)
+        # Round 0 holds each cluster's nodes_per_cluster best nodes, every later round one more per cluster.
+        seen: dict[int, int] = {}
+        rounds: dict[int, int] = {}
         for i in order:
             cluster = int(labels[i])
-            if taken.get(cluster, 0) < self.nodes_per_cluster:
-                taken[cluster] = taken.get(cluster, 0) + 1
-                keep.append(i)
-                if len(keep) == self.top_n:
-                    break
-        if not self.add_metadata:
-            return [nodes[i] for i in keep]
-        return [
+            rank = seen.get(cluster, 0)
+            seen[cluster] = rank + 1
+            rounds[i] = max(0, rank - call.nodes_per_cluster + 1)
+        allowed = order if call.fill else [i for i in order if rounds[i] == 0]
+        chosen = set(sorted(allowed, key=rounds.__getitem__)[: call.target])  # stable: best first in a round
+        keep = [i for i in order if i in chosen]
+        if not call.add_metadata:
+            return [nodes[i] for i in keep], fitted
+        marked = [
             NodeWithScore(
-                node=annotated(nodes[i].node, {CLUSTER_KEY: int(labels[i])}, owner=_OWNER), score=nodes[i].score
+                node=annotated(nodes[i].node, {QUERY_CLUSTER_KEY: int(labels[i])}, owner=_OWNER),
+                score=nodes[i].score,
             )
             for i in keep
         ]
+        return marked, fitted
+
+    def _finish(
+        self, nodes: Sequence[NodeWithScore], pending: _Pending | None, computed: Sequence[Any], call: _Call
+    ) -> tuple[list[NodeWithScore], FitOutput | None]:
+        """Everything after the embedding calls: check, cache, cluster and select (CPU-bound)."""
+        if pending is None:
+            self._check_given(nodes)
+            return self._select(nodes, None, call)
+        return self._select(nodes, self._matrix(nodes, pending, computed, call), call)
 
     # ------------------------------------------------------------------ BaseNodePostprocessor
 
-    def _event_payload(self, nodes: list[NodeWithScore], query_bundle: QueryBundle | None) -> dict[str, Any]:
-        payload: dict[str, Any] = {EventPayload.NODES: nodes, EventPayload.TOP_K: self.top_n}
+    @staticmethod
+    def _event_payload(nodes: list[NodeWithScore], query_bundle: QueryBundle | None, call: _Call) -> dict[str, Any]:
+        payload: dict[str, Any] = {EventPayload.NODES: nodes, EventPayload.TOP_K: call.top_n}
         if query_bundle is not None:
             payload[EventPayload.QUERY_STR] = query_bundle.query_str
         return payload
@@ -219,26 +364,88 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
     def _postprocess_nodes(
         self, nodes: list[NodeWithScore], query_bundle: QueryBundle | None = None
     ) -> list[NodeWithScore]:
-        """Return up to ``top_n`` best-scored nodes drawn from different clusters."""
+        """Return up to ``top_n`` best-scored nodes, drawn from different clusters first."""
+        self._last_fit = None
         if not nodes:
             return []
+        call = self._plan_call(len(nodes))
         with self.callback_manager.event(
-            CBEventType.RERANKING, payload=self._event_payload(nodes, query_bundle)
+            CBEventType.RERANKING, payload=self._event_payload(nodes, query_bundle, call)
         ) as event:
-            result = self._select(nodes, self._vectors(nodes))
+            pending = self._plan(nodes, call) if call.cluster else None
+            computed: Sequence[Any] = []
+            if pending is not None and pending.model is not None:
+                computed = pending.model.get_text_embedding_batch(pending.texts)
+            result, fitted = self._finish(nodes, pending, computed, call)
             event.on_end(payload={EventPayload.NODES: result})
+        self._last_fit = fitted
         return result
 
     async def _apostprocess_nodes(
         self, nodes: list[NodeWithScore], query_bundle: QueryBundle | None = None
     ) -> list[NodeWithScore]:
-        """Async version: embeds with the async method, clusters in a worker thread."""
+        """Async version: embeds with the async method, checks and clusters in a worker thread."""
+        self._last_fit = None
         if not nodes:
             return []
+        call = self._plan_call(len(nodes))
         with self.callback_manager.event(
-            CBEventType.RERANKING, payload=self._event_payload(nodes, query_bundle)
+            CBEventType.RERANKING, payload=self._event_payload(nodes, query_bundle, call)
         ) as event:
-            rows = await self._avectors(nodes)
-            result = await asyncio.to_thread(self._select, nodes, rows)
+            pending = self._plan(nodes, call) if call.cluster else None
+            computed: Sequence[Any] = []
+            if pending is not None and pending.model is not None:
+                computed = await pending.model.aget_text_embedding_batch(pending.texts)
+            result, fitted = await asyncio.to_thread(self._finish, nodes, pending, computed, call)
             event.on_end(payload={EventPayload.NODES: result})
+        self._last_fit = fitted
         return result
+
+
+def _warn_zero(ids: Sequence[str]) -> None:
+    """Name each node with an all-zero embedding once, up to ``MAX_ZERO_NAMED`` nodes per process."""
+    for node_id in ids:
+        if node_id not in _zero_named:
+            if len(_zero_named) >= MAX_ZERO_NAMED:
+                warn_once(
+                    "diversity:zero-embedding-more",
+                    "%s: more than %d nodes have an all-zero embedding; further ones are not named",
+                    _OWNER,
+                    MAX_ZERO_NAMED,
+                )
+                return
+            _zero_named.add(node_id)
+        warn_once(
+            f"diversity:zero-embedding:{node_id}",
+            "%s: node %r has an all-zero embedding, which has no direction; such nodes are not clustered and "
+            "form one group of their own",
+            _OWNER,
+            node_id,
+        )
+
+
+@dataclass(frozen=True)
+class _Pending:
+    """The vectors known before embedding, and what to embed: ``model`` is None when nothing is missing."""
+
+    vectors: list[Any]
+    missing: list[int]
+    texts: list[str]
+    model: BaseEmbedding | None
+
+
+@dataclass(frozen=True)
+class _Call:
+    """One call's settings, read once at its start."""
+
+    k: int
+    target: int
+    top_n: int
+    nodes_per_cluster: int
+    fill: bool
+    add_metadata: bool
+    cluster: bool
+    embed_model: BaseEmbedding | None
+    embedding_cache: EmbeddingCache | None
+    normalize: bool
+    fit_options: dict[str, Any]

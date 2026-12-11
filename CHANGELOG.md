@@ -16,11 +16,14 @@ the minor version.
   `emeans_core.dedup`, with report mode, `keep="longest"`, `ReferenceVectors` or a vector store as
   reference, and sync and async paths. It never reuses an `IngestionCache` result and raises in a
   pipeline worker process (`num_workers > 1`).
-- `EMeansDiversityPostprocessor`: query-time diversity. It clusters the retrieved nodes and keeps up
-  to `top_n` best-scored nodes, at most `nodes_per_cluster` per cluster. Relevance is
-  `NodeWithScore.score`, or retrieval order when a score is missing. Embeddings come from the nodes,
-  an `EmbeddingCache` or an embedding model. Optional `emeans_cluster_id` metadata, sync and async
-  paths.
+- `EMeansDiversityPostprocessor`: query-time diversity. It clusters the retrieved nodes and keeps
+  `top_n` nodes: first up to `nodes_per_cluster` best-scored nodes from each cluster, then one more
+  per cluster at a time (`fill=False`: never more than `nodes_per_cluster` per cluster). Relevance is
+  `NodeWithScore.score`, or retrieval order when a score is missing or NaN. Embeddings come from the
+  nodes, an `EmbeddingCache` or an embedding model, and only when clustering can change the result;
+  model vectors are checked before caching, and all-zero vectors form one group of their own (cosine).
+  Optional `emeans_query_cluster_id` metadata (separate from dedup's `emeans_cluster_id`), settings
+  validated on assignment, sync and async paths.
 - CPU benchmarks (`benchmarks/`, `BENCHMARKS.md`): the dedup step's overhead over `emeans_core.dedup`,
   alone and in an `IngestionPipeline`, and the postprocessor's latency and topic coverage. A test runs
   every Python block of the README, which now notes that `IngestionPipeline`'s default cache stores an

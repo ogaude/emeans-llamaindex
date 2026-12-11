@@ -43,10 +43,9 @@ def test_readme_block_runs(block: str, namespace: dict[str, Any]) -> None:
         texts = [node.get_content() for node in namespace["nodes"]]
         assert len(texts) == 1 + DISTINCT_NOTES
         assert len(set(texts)) == len(texts)
-    if "query_engine" in namespace:  # the postprocessor block: all 7 nodes are retrieved, at most top_n=4 kept
+    if "query_engine" in namespace:  # the postprocessor block: all 7 nodes are retrieved, top_n=4 kept
         engine = namespace["query_engine"]
         kept = engine.query("What is e-means?").source_nodes
-        # At most one node per cluster: 4 when every cluster is non-empty, fewer if e-means leaves one empty.
-        assert 1 < len(kept) <= 4
+        assert len(kept) == 4  # filled up to top_n even if e-means leaves a cluster empty
         (post,) = [p for p in engine._node_postprocessors if isinstance(p, EMeansDiversityPostprocessor)]
         assert post.last_fit is not None  # clustering ran (7 nodes, 4 clusters)

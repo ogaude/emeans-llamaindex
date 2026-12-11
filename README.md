@@ -100,24 +100,50 @@ query_engine = index.as_query_engine(
 )
 ```
 
-The nodes are grouped into `num_clusters` clusters (default `top_n`, clamped with a warning to the
-number of nodes); each cluster gives at most `nodes_per_cluster` nodes, its best-scored ones, and the
-result holds at most `top_n` nodes.
+The nodes are grouped into `num_clusters` clusters (default `top_n`). Each cluster first contributes
+up to `nodes_per_cluster` nodes, its best-scored ones; when that gives fewer than `top_n` nodes (some
+clusters were empty, as with near-identical retrievals, or `num_clusters` is below `top_n`), the
+result is filled in rounds, each taking the best remaining node of every cluster that has one,
+best-scored first. So it holds `top_n` nodes whenever at least that many were retrieved, like
+LlamaIndex's rerankers, spread over the clusters as evenly as their sizes allow. Those filling nodes
+can be near-duplicates of kept ones; `fill=False` never takes more than `nodes_per_cluster` nodes from
+a cluster, and the result can then hold fewer than `top_n`.
 
 - **Relevance** is the retriever's `NodeWithScore.score`, as for LlamaIndex rerankers: the result is
-  sorted by it, highest first, and scores are returned unchanged. If any node has no score, retrieval
-  order stands for relevance (earlier is better) and is kept.
+  sorted by it, highest first, and scores are returned unchanged (infinite scores sort as such). If any
+  node has no score, or a NaN score, retrieval order stands for relevance (earlier is better) and is
+  kept.
 - **Embeddings** come from `node.embedding` when the retriever returned them, else from
   `embedding_cache=` (an `emeans_core.EmbeddingCache`, one per embedding model), else from
-  `embed_model=` (`Settings.embed_model` when not given), which embeds each node's embed text. The
-  query is not embedded.
+  `embed_model=` (`Settings.embed_model` when not given), which embeds each node's embed text. Give
+  the model the index was built with: vectors from two models are not comparable, and a warning says
+  so when stored embeddings are mixed with ones made from `Settings.embed_model`. Vectors from the model
+  are checked together with the other nodes' vectors (dimensions, finite values) before they are cached. The query is not
+  embedded.
+- **No clustering, no embedding:** when clusters cannot change the result (no more nodes than
+  clusters, a single cluster, or a `nodes_per_cluster` no cluster can reach before `top_n` is met) and
+  `add_metadata` is off, the result is the plain `top_n` by score and no node is embedded (a single cluster with
+  `fill=False` gives its `nodes_per_cluster` best nodes). Embeddings
+  the nodes carry are still checked (dimensions, finite values), so a broken stored vector fails at any
+  retrieval size.
+- **`num_clusters`** larger than the number of retrieved nodes is clamped to it, with a warning. With
+  as many clusters as nodes every node is its own cluster, which turns diversity off: keep
+  `num_clusters` (or `top_n`) well below `similarity_top_k`.
 - **Clustering** is cosine by default (`normalize=False` for Euclidean). `device="auto"` stays on the
-  CPU for retrieval-sized inputs; `last_fit` holds the last clustering run, with the backend that ran.
-  When there are no more nodes than clusters, no clustering runs.
+  CPU for retrieval-sized inputs. With cosine, an all-zero embedding has no direction: such nodes are
+  left out of the clustering and together form one extra cluster (a warning names them, once each, up
+  to 100 per process). With `normalize=False` zero is a point like any other.
+- **`last_fit`** holds the last call's clustering run, with the backend that ran, or None when that call
+  did not cluster or failed. Concurrent calls on one instance overwrite it.
+- **Settings** are checked when the postprocessor is built and when one is changed (`post.top_n = 0`
+  raises), so a bad value fails at setup, not on the first large query. A call reads them once, at its
+  start (`Settings.embed_model` when it is needed).
 - **Metadata** (`add_metadata=True`, off by default): the kept nodes are returned as copies carrying
-  `emeans_cluster_id` (int), excluded from embeddings and LLM prompts; a key already present is left
-  as it is. Otherwise the input nodes are returned as they are.
-- **Async:** `apostprocess_nodes` embeds with the model's async method and clusters in a worker thread.
+  `emeans_query_cluster_id` (int), their cluster among this query's nodes, excluded from embeddings and
+  LLM prompts; a key already present is left as it is. It is separate from `emeans_cluster_id`, the
+  ingestion-time cluster that `EMeansDedupTransformation` records, and both can be present. Otherwise
+  the input nodes are returned as they are.
+- **Async:** `apostprocess_nodes` embeds with the model's async method, then checks and clusters in a worker thread.
   Both paths emit a `RERANKING` callback event.
 
 ## Bug reports
