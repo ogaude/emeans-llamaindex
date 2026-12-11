@@ -153,6 +153,13 @@ a cluster, and the result can then hold fewer than `top_n`.
 - **Async:** `apostprocess_nodes` embeds with the model's async method, then checks and clusters in a
   worker thread. Both paths emit a `RERANKING` callback event.
 
+## Benchmarks
+
+On synthetic vectors (CPU, 2 threads, embedding time not included), deduplicating 100,000 nodes (d = 768)
+took 7.2 s, 4.3 s of it in `emeans_core.dedup`. For 20 to 100 nodes, the diversity step took 6 to 10 ms and
+its 4 nodes covered 4.0 topics on average, against 1.0 to 1.6 for the plain top 4, at 38% to 49% of its mean
+score. Full tables: [BENCHMARKS.md](https://github.com/ogaude/emeans-llamaindex/blob/main/BENCHMARKS.md).
+
 ## Bug reports
 
 Include the output of `python -m emeans_llamaindex.env --alias <any-name>`: a sanitised platform
