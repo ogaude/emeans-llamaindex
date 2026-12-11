@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "emeans-llamaindex"
 version = "0.1.0"
-description = "LlamaIndex (llama-index) near-duplicate removal and diversity reranking built on e-means k-means (CPU, optional ROCm/CUDA GPU)"
+description = "LlamaIndex (llama-index) near-duplicate removal and diversity reranking built on e-means, Meta FAIR's mini-batch k-means (CPU, optional ROCm/CUDA GPU)"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
