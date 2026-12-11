@@ -20,7 +20,8 @@ def embed_text(node: BaseNode) -> str:
     return node.get_content(metadata_mode=MetadataMode.EMBED)
 
 
-def _named(ids: Sequence[str]) -> str:
+def named(ids: Sequence[str]) -> str:
+    """The ids quoted for a message, at most ``MAX_NAMED`` of them."""
     shown = ", ".join(repr(i) for i in ids[:MAX_NAMED])
     return shown + (f" and {len(ids) - MAX_NAMED} more" if len(ids) > MAX_NAMED else "")
 
@@ -30,7 +31,7 @@ def plan_vectors(nodes: Sequence[BaseNode], embed_model: BaseEmbedding | None) -
     missing = [i for i, node in enumerate(nodes) if node.embedding is None]
     if missing and embed_model is None:
         msg = (
-            f"{len(missing)} node(s) have no embedding ({_named([nodes[i].node_id for i in missing])}). "
+            f"{len(missing)} node(s) have no embedding ({named([nodes[i].node_id for i in missing])}). "
             "Place the dedup step after the embedding step, or give `embed_model`."
         )
         raise ValueError(msg)

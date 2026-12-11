@@ -3,17 +3,17 @@
 Near-duplicate removal and diversity reranking for [LlamaIndex](https://github.com/run-llama/llama_index),
 built on e-means k-means through [emeans-core](https://github.com/ogaude/emeans-core).
 
-**Status: in development, not released.**
+**Status: alpha.** While in 0.x, a breaking change bumps the minor version.
 
-## Install (from source)
+## Install
 
 ```bash
-pip install -e .
+pip install emeans-llamaindex
 ```
 
 The CPU path needs nothing else: emeans-core brings faiss-cpu. For AMD GPUs, install a ROCm build of
-torch first, then the `[rocm]` extra (`pip install -e ".[rocm]"`). There is no torch extra on purpose:
-pip would take the PyPI (CUDA) wheel.
+torch first, then the `[rocm]` extra (`pip install "emeans-llamaindex[rocm]"`). There is no torch
+extra on purpose: pip would take the PyPI (CUDA) wheel.
 
 ## Near-duplicate removal at ingestion: `EMeansDedupTransformation`
 
@@ -105,8 +105,9 @@ up to `nodes_per_cluster` nodes, its best-scored ones; when that gives fewer tha
 clusters were empty, as with near-identical retrievals, or `num_clusters` is below `top_n`), the
 result is filled in rounds, each taking the best remaining node of every cluster that has one,
 best-scored first. So it holds `top_n` nodes whenever at least that many were retrieved, like
-LlamaIndex's rerankers, spread over the clusters as evenly as their sizes allow. Those filling nodes
-can be near-duplicates of kept ones; `fill=False` never takes more than `nodes_per_cluster` nodes from
+LlamaIndex's rerankers. When the first contributions already exceed `top_n`, the best-scored of them
+are kept: with `nodes_per_cluster` above 1, a few clusters can then take every place. Filling nodes can
+be near-duplicates of kept ones; `fill=False` never takes more than `nodes_per_cluster` nodes from
 a cluster, and the result can then hold fewer than `top_n`.
 
 - **Relevance** is the retriever's `NodeWithScore.score`, as for LlamaIndex rerankers: the result is
@@ -118,23 +119,26 @@ a cluster, and the result can then hold fewer than `top_n`.
   `embed_model=` (`Settings.embed_model` when not given), which embeds each node's embed text. Give
   the model the index was built with: vectors from two models are not comparable, and a warning says
   so when stored embeddings are mixed with ones made from `Settings.embed_model`. Vectors from the model
-  are checked together with the other nodes' vectors (dimensions, finite values) before they are cached. The query is not
-  embedded.
-- **No clustering, no embedding:** when clusters cannot change the result (no more nodes than
-  clusters, a single cluster, or a `nodes_per_cluster` no cluster can reach before `top_n` is met) and
-  `add_metadata` is off, the result is the plain `top_n` by score and no node is embedded (a single cluster with
-  `fill=False` gives its `nodes_per_cluster` best nodes). Embeddings
-  the nodes carry are still checked (dimensions, finite values), so a broken stored vector fails at any
-  retrieval size.
+  are checked together with the other nodes' vectors (dimensions, finite values) before they are cached,
+  and with cosine an all-zero vector from the model is not cached (it is asked for again next time).
+  The query is not embedded.
+- **No clustering, no embedding:** with no more nodes than clusters, or a single cluster, nothing is
+  clustered and no node is embedded. The same holds, unless `add_metadata` is on (it needs the cluster
+  labels), when clusters cannot change the result: `fill` returns every node anyway, or no cluster can
+  exceed `nodes_per_cluster` before `top_n` is met. The result is then the plain `top_n` by score (a
+  single cluster with `fill=False` gives its `nodes_per_cluster` best nodes). Embeddings the nodes carry
+  are still checked (dimensions, finite values), so a broken stored vector fails at any retrieval size.
 - **`num_clusters`** larger than the number of retrieved nodes is clamped to it, with a warning. With
   as many clusters as nodes every node is its own cluster, which turns diversity off: keep
   `num_clusters` (or `top_n`) well below `similarity_top_k`.
 - **Clustering** is cosine by default (`normalize=False` for Euclidean). `device="auto"` stays on the
   CPU for retrieval-sized inputs. With cosine, an all-zero embedding has no direction: such nodes are
-  left out of the clustering and together form one extra cluster (a warning names them, once each, up
-  to 100 per process). With `normalize=False` zero is a point like any other.
+  left out of the clustering and together form one extra cluster, which competes for a place by score
+  like the others, so a well-scored one can take the place of a topic (a warning names them, once each,
+  up to 100 per process). With `normalize=False` zero is a point like any other.
 - **`last_fit`** holds the last call's clustering run, with the backend that ran, or None when that call
-  did not cluster or failed. Concurrent calls on one instance overwrite it.
+  did not cluster or failed. Its labels and scores cover the clustered nodes only: nodes left out for an
+  all-zero embedding have no entry. Concurrent calls on one instance overwrite it.
 - **Settings** are checked when the postprocessor is built and when one is changed (`post.top_n = 0`
   raises), so a bad value fails at setup, not on the first large query. A call reads them once, at its
   start (`Settings.embed_model` when it is needed).
@@ -143,8 +147,8 @@ a cluster, and the result can then hold fewer than `top_n`.
   LLM prompts; a key already present is left as it is. It is separate from `emeans_cluster_id`, the
   ingestion-time cluster that `EMeansDedupTransformation` records, and both can be present. Otherwise
   the input nodes are returned as they are.
-- **Async:** `apostprocess_nodes` embeds with the model's async method, then checks and clusters in a worker thread.
-  Both paths emit a `RERANKING` callback event.
+- **Async:** `apostprocess_nodes` embeds with the model's async method, then checks and clusters in a
+  worker thread. Both paths emit a `RERANKING` callback event.
 
 ## Bug reports
 

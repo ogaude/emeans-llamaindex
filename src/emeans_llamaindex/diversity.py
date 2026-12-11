@@ -26,7 +26,7 @@ from llama_index.core.postprocessor.types import BaseNodePostprocessor
 from llama_index.core.schema import NodeWithScore, QueryBundle
 from llama_index.core.settings import Settings
 
-from emeans_llamaindex._nodes import annotated, check_count, embed_text
+from emeans_llamaindex._nodes import annotated, check_count, embed_text, named
 
 __all__ = ["QUERY_CLUSTER_KEY", "EMeansDiversityPostprocessor"]
 
@@ -51,9 +51,10 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
     cluster first contributes up to ``nodes_per_cluster`` nodes, its best-scored ones; if that gives fewer
     than ``top_n`` nodes (some clusters were empty or small), the result is filled up to ``top_n`` in
     rounds: each round takes the best remaining node of every cluster that has one, best-scored first. So
-    the result holds ``min(top_n, len(nodes))`` nodes, spread over the clusters as evenly as their sizes
-    allow. With ``fill=False`` a cluster never contributes more than ``nodes_per_cluster`` nodes, and the
-    result can hold fewer.
+    the result holds ``min(top_n, len(nodes))`` nodes. When the first contributions already exceed
+    ``top_n``, the best-scored of them are kept: with ``nodes_per_cluster`` above 1, a few clusters can
+    then take every place. With ``fill=False`` a cluster never contributes more than
+    ``nodes_per_cluster`` nodes, and the result can hold fewer.
 
     Relevance is the retriever's ``NodeWithScore.score``: the result is sorted by it, highest first, and
     scores are returned unchanged (infinite scores sort as such). If any node has no score, or a NaN
@@ -61,16 +62,21 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
 
     Embeddings come from ``node.embedding`` when the retriever returned them, else from
     ``embedding_cache``, else from ``embed_model`` (``Settings.embed_model`` when not given), which
-    embeds each node's embed text; give the model the index was built with. Nodes are embedded only when
-    clusters can change the result (and ``add_metadata`` is off): not with no more nodes than clusters,
-    a single cluster, or a ``nodes_per_cluster`` no cluster can reach before ``top_n`` is met. The query
-    is not embedded. With ``normalize=True`` an all-zero embedding has no direction: such nodes are left
-    out of the clustering and together form one extra cluster (a warning names them, once each, up to 100
-    per process). With ``normalize=False`` zero is a point like any other.
+    embeds each node's embed text; give the model the index was built with. Nodes are never embedded
+    when there are no more nodes than clusters, or a single cluster. Otherwise they are embedded when
+    ``add_metadata`` is on (it needs the labels) or when clusters can change the result: not when
+    ``fill`` returns every node anyway, nor when no cluster can exceed ``nodes_per_cluster`` before
+    ``top_n`` is met. The query is not embedded.
+
+    With ``normalize=True`` an all-zero embedding has no direction: such nodes are left out of the
+    clustering and together form one extra cluster, which competes for a place by score like the others
+    (a warning names them, once each, up to 100 per process); zero vectors from the model are not cached,
+    so they are asked for again next time. With ``normalize=False`` zero is a point like any other.
 
     A call reads its settings once, at its start (``Settings.embed_model`` when it is needed).
     ``last_fit`` describes the last call on this instance (None when it did not cluster or failed);
-    concurrent calls overwrite it.
+    its labels and scores cover the clustered nodes only, in retrieval order, so nodes left out for an
+    all-zero embedding have no entry. Concurrent calls overwrite it.
 
     Example:
         .. code-block:: python
@@ -192,7 +198,8 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
     @property
     def last_fit(self) -> FitOutput | None:
         """The clustering run of the last call (backend in ``backend`` and ``info``); None when that call did
-        not cluster. Concurrent calls on one instance overwrite it."""
+        not cluster or failed. Its labels and scores skip nodes left out for an all-zero embedding (cosine).
+        Concurrent calls on one instance overwrite it."""
         return self._last_fit
 
     # ------------------------------------------------------------------ embeddings
@@ -230,14 +237,16 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
         """Every node's vector as one checked matrix; ``computed`` fills the missing rows.
 
         All rows are checked together (dimensions and finiteness, naming the node) before the computed ones
-        are cached: a bad answer from the model must fail this call, not every later one."""
+        are cached: a bad answer from the model must fail this call, not every later one. In cosine geometry
+        an all-zero vector is not cached either: it carries no direction and may be a passing model fault."""
         check_count(computed, len(pending.missing))
         vectors = list(pending.vectors)
         for i, vector in zip(pending.missing, computed, strict=True):
             vectors[i] = vector
-        x = as_matrix(vectors, ids=[nws.node.node_id for nws in nodes])
+        x = _checked_matrix(vectors, [nws.node.node_id for nws in nodes])
         if pending.missing and call.embedding_cache is not None:
-            call.embedding_cache.put_many(pending.texts, computed)
+            usable = [j for j, i in enumerate(pending.missing) if not call.normalize or bool(x[i].any())]
+            call.embedding_cache.put_many([pending.texts[j] for j in usable], [computed[j] for j in usable])
         return x
 
     # ------------------------------------------------------------------ selection
@@ -246,9 +255,10 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
         """The settings of one call, read once, so that a reassignment during the call cannot change it."""
         k = min(self.top_n, n) if self.num_clusters is None else clamp_k(self.num_clusters, n, what=_OWNER)
         target = min(self.top_n, n)
-        # Clusters change the result only with 1 < k < n, and only when a cluster can reach its cap before
-        # the target is met (or the labels are wanted as metadata).
-        cluster = 1 < k < n and (self.add_metadata or self.nodes_per_cluster < target)
+        # Clusters change the result only with 1 < k < n, when a cluster can reach its cap before the target
+        # is met, and not when filling returns every node anyway. Labels wanted as metadata need them too.
+        matters = self.nodes_per_cluster < target and not (self.fill and target == n)
+        cluster = 1 < k < n and (self.add_metadata or matters)
         return _Call(
             k=k,
             target=target,
@@ -276,7 +286,7 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
         stored vector fails the same way whatever the number of retrieved nodes. No model call."""
         given = [(nws.node.node_id, nws.node.embedding) for nws in nodes if nws.node.embedding is not None]
         if given:
-            as_matrix([vector for _, vector in given], ids=[node_id for node_id, _ in given])
+            _checked_matrix([vector for _, vector in given], [node_id for node_id, _ in given])
 
     @staticmethod
     def _labels(
@@ -286,7 +296,8 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
         all-zero embedding share one label beyond the clusters, and only the other rows are clustered."""
         n = len(nodes)
         if not call.cluster:
-            # One cluster, one node per cluster, or a cap no cluster can reach: labels do not matter.
+            # One cluster, one node per cluster, a cap no cluster can reach, or every node returned: the
+            # labels do not matter.
             return (np.zeros(n, dtype=np.int64) if call.k == 1 else np.arange(n)), None
         if x is None:
             msg = "internal error: clustering needs the node embeddings"
@@ -400,6 +411,21 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
             event.on_end(payload={EventPayload.NODES: result})
         self._last_fit = fitted
         return result
+
+
+def _checked_matrix(vectors: Sequence[Any], ids: Sequence[str]) -> np.ndarray:
+    """``as_matrix``, with the nodes of each dimension named when dimensions are mixed."""
+    by_dim: dict[int, list[str]] = {}
+    for node_id, vector in zip(ids, vectors, strict=True):
+        by_dim.setdefault(len(vector), []).append(node_id)
+    if len(by_dim) > 1:
+        groups = sorted(by_dim.items(), key=lambda item: len(item[1]))  # the odd ones first
+        msg = (
+            f"mixed embedding dimensions: {'; '.join(f'{dim} for node(s) {named(who)}' for dim, who in groups)}. "
+            "Every node must be embedded with the same model."
+        )
+        raise ValueError(msg)
+    return as_matrix(vectors, ids=ids)
 
 
 def _warn_zero(ids: Sequence[str]) -> None:

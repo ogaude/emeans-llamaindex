@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import threading
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -215,18 +216,35 @@ def topic_of(node_id: str) -> int:
     return int(node_id.split("-")[1]) // 4  # three_topics(): 4 nodes per topic, grouped
 
 
+def fit_by_topic(x: np.ndarray, k: int, **kwargs: Any) -> Any:
+    """Stands in for ``fit``: labels rows of ``three_topics()`` by topic, so that a test of the selection does
+    not depend on the optimum k-means finds."""
+    return SimpleNamespace(labels=np.argmax(x @ three_topics()[[0, 4, 8]].T, axis=1))
+
+
 @pytest.mark.parametrize("zero_at", [0, 4])
-def test_zero_embedding_takes_no_topic_slot(caplog: pytest.LogCaptureFixture, zero_at: int) -> None:
+def test_zero_embedding_is_a_group_beyond_the_clusters(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, zero_at: int
+) -> None:
+    monkeypatch.setattr(diversity_module, "fit", fit_by_topic)
     x = three_topics()
     x[zero_at] = 0.0
-    post = EMeansDiversityPostprocessor(top_n=4, device="cpu", fill=False)
-    out = post.postprocess_nodes(scored(x))
-    ids = [n.node.node_id for n in out]
-    real = [i for i in ids if i != f"node-{zero_at}"]
-    assert {topic_of(i) for i in real} == {0, 1, 2}  # every topic present: the zero node took no cluster's slot
-    assert f"node-{zero_at}" in caplog.text
-    small = EMeansDiversityPostprocessor(top_n=3, device="cpu").postprocess_nodes(scored(x[3:6]))  # k == n
-    assert len(small) == 3
+    zero_id = f"node-{zero_at}"
+
+    def kept(top_n: int, zero_score: float) -> list[str]:
+        nodes = scored(x)
+        nodes[zero_at].score = zero_score
+        post = EMeansDiversityPostprocessor(top_n=top_n, num_clusters=3, device="cpu", fill=False)
+        return [n.node.node_id for n in post.postprocess_nodes(nodes)]
+
+    for score in (2.0, 0.0):  # 4 places: the 3 topics and the zero group
+        ids = kept(4, score)
+        assert zero_id in ids
+        assert {topic_of(i) for i in ids if i != zero_id} == {0, 1, 2}
+    ids = kept(3, 2.0)  # 3 places: it competes by score, and the best score wins one
+    assert ids[0] == zero_id and {topic_of(i) for i in ids[1:]} == {0, 1}
+    assert {topic_of(i) for i in kept(3, 0.0)} == {0, 1, 2} and zero_id not in kept(3, 0.0)
+    assert zero_id in caplog.text
 
 
 def test_zero_embedding_warning_names_each_node(caplog: pytest.LogCaptureFixture) -> None:
@@ -478,3 +496,65 @@ async def test_async_checks_vectors_off_the_loop(monkeypatch: pytest.MonkeyPatch
     post = EMeansDiversityPostprocessor(top_n=3, device="cpu", embed_model=KeyedEmbedding())
     await post.apostprocess_nodes(scored(None, n=12))
     assert threads and threading.get_ident() not in threads
+
+
+def test_no_embedding_when_every_node_is_returned() -> None:
+    model = KeyedEmbedding()
+    nodes = scored(None, n=5)
+    post = EMeansDiversityPostprocessor(top_n=6, num_clusters=3, device="cpu", embed_model=model)
+    assert len(post.postprocess_nodes(nodes)) == 5
+    assert model.texts == [] and post.last_fit is None
+    post.fill = False  # now a cluster's cap can drop nodes
+    assert len(post.postprocess_nodes(nodes)) <= 3
+    assert len(model.texts) == 5
+
+
+@pytest.mark.parametrize("normalize", [True, False])
+def test_zero_vector_from_the_model_is_cached_only_in_euclidean(normalize: bool) -> None:
+    x = three_topics()
+    nodes = scored(None, n=12)
+    texts = [n.node.get_content(metadata_mode=MetadataMode.EMBED) for n in nodes]
+    table = {t: v.tolist() for t, v in zip(texts, x)}
+    cache = EmbeddingCache()
+    faulty = KeyedEmbedding(table={**table, texts[4]: [0.0] * x.shape[1]})
+    EMeansDiversityPostprocessor(
+        device="cpu", normalize=normalize, embed_model=faulty, embedding_cache=cache
+    ).postprocess_nodes(nodes)
+    recovered = KeyedEmbedding(table=table)
+    EMeansDiversityPostprocessor(
+        device="cpu", normalize=normalize, embed_model=recovered, embedding_cache=cache
+    ).postprocess_nodes(nodes)
+    assert recovered.texts == ([texts[4]] if normalize else [])
+    assert len(cache) == 12
+
+
+def test_mixed_dimensions_name_the_nodes() -> None:
+    for top_n in (3, 12):  # with and without clustering
+        nodes = scored(three_topics())
+        nodes[7].node.embedding = [1.0] * 8
+        with pytest.raises(ValueError, match=r"mixed embedding dimensions: 8 for node\(s\) 'node-7'; 16 for"):
+            EMeansDiversityPostprocessor(top_n=top_n, device="cpu").postprocess_nodes(nodes)
+
+
+def test_last_fit_covers_the_clustered_nodes_only() -> None:
+    x = three_topics()
+    x[4] = 0.0
+    post = EMeansDiversityPostprocessor(top_n=3, device="cpu")
+    post.postprocess_nodes(scored(x))
+    assert post.last_fit is not None and len(post.last_fit.labels) == 11
+
+
+def test_first_contributions_beyond_top_n_are_cut_by_score(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(diversity_module, "fit", fit_by_topic)
+    nodes = scored(three_topics(), [0.99, 0.98, 0.1, 0.1, 0.97, 0.96, 0.1, 0.1, 0.5, 0.4, 0.1, 0.1])
+    post = EMeansDiversityPostprocessor(top_n=4, num_clusters=3, nodes_per_cluster=2, device="cpu")
+    assert [n.node.node_id for n in post.postprocess_nodes(nodes)] == ["node-0", "node-1", "node-4", "node-5"]
+
+
+def test_add_metadata_embeds_even_when_clusters_cannot_change_the_result() -> None:
+    for add_metadata, embedded in ((False, 0), (True, 20)):
+        model = KeyedEmbedding()
+        EMeansDiversityPostprocessor(
+            top_n=3, nodes_per_cluster=3, add_metadata=add_metadata, device="cpu", embed_model=model
+        ).postprocess_nodes(scored(None, n=20))
+        assert len(model.texts) == embedded

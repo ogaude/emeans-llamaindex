@@ -7,6 +7,10 @@ the minor version.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-11
+
+First release.
+
 ### Added
 
 - Packaging (`llama-index-core>=0.14.0,<0.15`, `emeans-core>=0.2.5,<0.3`, `[rocm]` extra through
@@ -20,8 +24,10 @@ the minor version.
   `top_n` nodes: first up to `nodes_per_cluster` best-scored nodes from each cluster, then one more
   per cluster at a time (`fill=False`: never more than `nodes_per_cluster` per cluster). Relevance is
   `NodeWithScore.score`, or retrieval order when a score is missing or NaN. Embeddings come from the
-  nodes, an `EmbeddingCache` or an embedding model, and only when clustering can change the result;
-  model vectors are checked before caching, and all-zero vectors form one group of their own (cosine).
+  nodes, an `EmbeddingCache` or an embedding model, and only when clustering can change the result
+  or its labels are wanted as metadata;
+  model vectors are checked before caching, and all-zero vectors form one group of their own and are
+  not cached (cosine).
   Optional `emeans_query_cluster_id` metadata (separate from dedup's `emeans_cluster_id`), settings
   validated on assignment, sync and async paths.
 - CPU benchmarks (`benchmarks/`, `BENCHMARKS.md`): the dedup step's overhead over `emeans_core.dedup`,
