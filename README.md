@@ -119,9 +119,10 @@ a cluster, and the result can then hold fewer than `top_n`.
   `embed_model=` (`Settings.embed_model` when not given), which embeds each node's embed text. Give
   the model the index was built with: vectors from two models are not comparable, and a warning says
   so when stored embeddings are mixed with ones made from `Settings.embed_model`. Vectors from the model
-  are checked together with the other nodes' vectors (dimensions, finite values) before they are cached,
-  and with cosine an all-zero vector from the model is not cached (it is asked for again next time).
-  The query is not embedded.
+  are checked together with the other nodes' vectors (dimensions, finite values) before they are cached.
+  With cosine, an all-zero vector found in the cache is asked for again once per postprocessor, in case
+  it was a passing fault of the model; if the model fails then, the cached one is used. The query is not
+  embedded.
 - **No clustering, no embedding:** with no more nodes than clusters, or a single cluster, nothing is
   clustered and no node is embedded. The same holds, unless `add_metadata` is on (it needs the cluster
   labels), when clusters cannot change the result: `fill` returns every node anyway, or no cluster can

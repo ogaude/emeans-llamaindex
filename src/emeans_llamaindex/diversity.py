@@ -43,6 +43,9 @@ MAX_ZERO_NAMED = 100
 
 _zero_named: set[str] = set()
 
+MAX_ZERO_RETRIED = 10_000
+"""Each instance remembers at most this many texts whose cached all-zero vector it asked for again."""
+
 
 class EMeansDiversityPostprocessor(BaseNodePostprocessor):
     """Cluster the retrieved nodes and keep the best-scored ones from different clusters.
@@ -70,8 +73,10 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
 
     With ``normalize=True`` an all-zero embedding has no direction: such nodes are left out of the
     clustering and together form one extra cluster, which competes for a place by score like the others
-    (a warning names them, once each, up to 100 per process); zero vectors from the model are not cached,
-    so they are asked for again next time. With ``normalize=False`` zero is a point like any other.
+    (a warning names them, once each, up to 100 per process). An all-zero vector found in
+    ``embedding_cache`` is asked for again once per instance, in case it was a passing fault of the model;
+    the new answer replaces it, and if the model fails the cached one is used. With ``normalize=False``
+    zero is a point like any other.
 
     A call reads its settings once, at its start (``Settings.embed_model`` when it is needed).
     ``last_fit`` describes the last call on this instance (None when it did not cluster or failed);
@@ -101,7 +106,8 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
         default=None,
         exclude=True,
         description="Optional cache of node embeddings by embed text, so that nodes seen in earlier queries are "
-        "not embedded again. Use one cache per embedding model.",
+        "not embedded again (with normalize=True, a cached all-zero vector is asked for again once). Use one "
+        "cache per embedding model.",
     )
     top_n: int = Field(
         default=3, description="Number of nodes returned (fewer when fewer were retrieved, or with fill=False)."
@@ -150,6 +156,7 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
     )
 
     _last_fit: FitOutput | None = PrivateAttr(default=None)
+    _zero_retried: set[int] = PrivateAttr(default_factory=set)  # hashes of embed texts
 
     @classmethod
     def class_name(cls) -> str:
@@ -204,22 +211,39 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
 
     # ------------------------------------------------------------------ embeddings
 
-    @staticmethod
-    def _plan(nodes: Sequence[NodeWithScore], call: _Call) -> _Pending:
-        """Known vectors (from the nodes, then the cache), and what is still to embed, with which model."""
+    def _plan(self, nodes: Sequence[NodeWithScore], call: _Call) -> _Pending:
+        """Known vectors (from the nodes, then the cache), and what is still to embed, with which model.
+
+        In cosine geometry a cached all-zero vector is embedded again, once per text and instance."""
         vectors: list[Any] = [n.node.embedding for n in nodes]
         missing = [i for i, v in enumerate(vectors) if v is None]
         carried = len(nodes) - len(missing)
         texts = [embed_text(nodes[i].node) for i in missing]
+        fallback: list[Any] | None = None
         if missing and call.embedding_cache is not None:
             cached = call.embedding_cache.get_many(texts)
+            again = [
+                call.normalize and v is not None and not any(v) and hash(t) not in self._zero_retried
+                for t, v in zip(texts, cached, strict=True)
+            ]
             for i, vector in zip(missing, cached, strict=True):
                 vectors[i] = vector
-            texts = [t for i, t in zip(missing, texts, strict=True) if vectors[i] is None]
-            missing = [i for i in missing if vectors[i] is None]
+            ask = [j for j, vector in enumerate(cached) if vector is None or again[j]]
+            if ask and all(again[j] for j in ask):
+                fallback = [cached[j] for j in ask]
+            if len(self._zero_retried) >= MAX_ZERO_RETRIED:
+                self._zero_retried.clear()
+            self._zero_retried.update(hash(texts[j]) for j in ask if again[j])
+            texts, missing = [texts[j] for j in ask], [missing[j] for j in ask]
         if not missing:
-            return _Pending(vectors, missing, texts, None)
-        model = call.embed_model if call.embed_model is not None else Settings.embed_model
+            return _Pending(vectors, missing, texts, None, None)
+        try:
+            model = call.embed_model if call.embed_model is not None else Settings.embed_model
+        except Exception as error:  # no usable default model
+            if fallback is None:
+                raise
+            _warn_retry_failed(error)
+            return _Pending(vectors, [], [], None, None)
         if carried and call.embed_model is None:
             name = f"{type(model).__name__}({model.model_name})"
             warn_once(
@@ -230,23 +254,21 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
                 _OWNER,
                 name,
             )
-        return _Pending(vectors, missing, texts, model)
+        return _Pending(vectors, missing, texts, model, fallback)
 
     @staticmethod
     def _matrix(nodes: Sequence[NodeWithScore], pending: _Pending, computed: Sequence[Any], call: _Call) -> np.ndarray:
         """Every node's vector as one checked matrix; ``computed`` fills the missing rows.
 
         All rows are checked together (dimensions and finiteness, naming the node) before the computed ones
-        are cached: a bad answer from the model must fail this call, not every later one. In cosine geometry
-        an all-zero vector is not cached either: it carries no direction and may be a passing model fault."""
+        are cached: a bad answer from the model must fail this call, not every later one."""
         check_count(computed, len(pending.missing))
         vectors = list(pending.vectors)
         for i, vector in zip(pending.missing, computed, strict=True):
             vectors[i] = vector
         x = _checked_matrix(vectors, [nws.node.node_id for nws in nodes])
         if pending.missing and call.embedding_cache is not None:
-            usable = [j for j, i in enumerate(pending.missing) if not call.normalize or bool(x[i].any())]
-            call.embedding_cache.put_many([pending.texts[j] for j in usable], [computed[j] for j in usable])
+            call.embedding_cache.put_many(pending.texts, computed)
         return x
 
     # ------------------------------------------------------------------ selection
@@ -281,24 +303,35 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
         )
 
     @staticmethod
-    def _check_given(nodes: Sequence[NodeWithScore]) -> None:
+    def _check_given(nodes: Sequence[NodeWithScore], call: _Call) -> list[int]:
         """Check the embeddings the nodes carry (dimensions, finiteness) when no clustering runs, so a bad
-        stored vector fails the same way whatever the number of retrieved nodes. No model call."""
-        given = [(nws.node.node_id, nws.node.embedding) for nws in nodes if nws.node.embedding is not None]
-        if given:
-            _checked_matrix([vector for _, vector in given], [node_id for node_id, _ in given])
+        stored vector fails the same way whatever the number of retrieved nodes. No model call.
+
+        Returns the nodes that carry an all-zero embedding, which has no direction in cosine geometry."""
+        given = [i for i, nws in enumerate(nodes) if nws.node.embedding is not None]
+        if not given:
+            return []
+        x = _checked_matrix([nodes[i].node.embedding for i in given], [nodes[i].node.node_id for i in given])
+        if not call.normalize:
+            return []
+        zero = [i for i, row in zip(given, x, strict=True) if not row.any()]
+        _warn_zero([nodes[i].node.node_id for i in zero])
+        return zero
 
     @staticmethod
     def _labels(
-        x: np.ndarray | None, nodes: Sequence[NodeWithScore], call: _Call
+        x: np.ndarray | None, nodes: Sequence[NodeWithScore], call: _Call, carried_zero: Sequence[int]
     ) -> tuple[np.ndarray, FitOutput | None]:
         """Cluster labels, and the clustering run if there was one. In cosine geometry, nodes with an
-        all-zero embedding share one label beyond the clusters, and only the other rows are clustered."""
+        all-zero embedding share one label beyond the clusters, and only the other rows are clustered.
+        ``carried_zero`` names them when no clustering runs."""
         n = len(nodes)
         if not call.cluster:
-            # One cluster, one node per cluster, a cap no cluster can reach, or every node returned: the
-            # labels do not matter.
-            return (np.zeros(n, dtype=np.int64) if call.k == 1 else np.arange(n)), None
+            # One cluster or one node per cluster; or labels do not matter (a cap no cluster can reach, or
+            # every node returned).
+            labels = np.zeros(n, dtype=np.int64) if call.k == 1 else np.arange(n, dtype=np.int64)
+            labels[list(carried_zero)] = call.k
+            return labels, None
         if x is None:
             msg = "internal error: clustering needs the node embeddings"
             raise RuntimeError(msg)
@@ -327,10 +360,10 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
         return list(range(len(nodes)))
 
     def _select(
-        self, nodes: Sequence[NodeWithScore], x: np.ndarray | None, call: _Call
+        self, nodes: Sequence[NodeWithScore], x: np.ndarray | None, call: _Call, carried_zero: Sequence[int] = ()
     ) -> tuple[list[NodeWithScore], FitOutput | None]:
         """The kept nodes, best first, and the clustering run if there was one."""
-        labels, fitted = self._labels(x, nodes, call)
+        labels, fitted = self._labels(x, nodes, call, carried_zero)
         order = self._order(nodes)
         # Round 0 holds each cluster's nodes_per_cluster best nodes, every later round one more per cluster.
         seen: dict[int, int] = {}
@@ -359,8 +392,7 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
     ) -> tuple[list[NodeWithScore], FitOutput | None]:
         """Everything after the embedding calls: check, cache, cluster and select (CPU-bound)."""
         if pending is None:
-            self._check_given(nodes)
-            return self._select(nodes, None, call)
+            return self._select(nodes, None, call, self._check_given(nodes, call))
         return self._select(nodes, self._matrix(nodes, pending, computed, call), call)
 
     # ------------------------------------------------------------------ BaseNodePostprocessor
@@ -386,7 +418,10 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
             pending = self._plan(nodes, call) if call.cluster else None
             computed: Sequence[Any] = []
             if pending is not None and pending.model is not None:
-                computed = pending.model.get_text_embedding_batch(pending.texts)
+                try:
+                    computed = pending.model.get_text_embedding_batch(pending.texts)
+                except Exception as error:
+                    computed = _cached_instead(pending, error)
             result, fitted = self._finish(nodes, pending, computed, call)
             event.on_end(payload={EventPayload.NODES: result})
         self._last_fit = fitted
@@ -406,7 +441,10 @@ class EMeansDiversityPostprocessor(BaseNodePostprocessor):
             pending = self._plan(nodes, call) if call.cluster else None
             computed: Sequence[Any] = []
             if pending is not None and pending.model is not None:
-                computed = await pending.model.aget_text_embedding_batch(pending.texts)
+                try:
+                    computed = await pending.model.aget_text_embedding_batch(pending.texts)
+                except Exception as error:
+                    computed = _cached_instead(pending, error)
             result, fitted = await asyncio.to_thread(self._finish, nodes, pending, computed, call)
             event.on_end(payload={EventPayload.NODES: result})
         self._last_fit = fitted
@@ -426,6 +464,23 @@ def _checked_matrix(vectors: Sequence[Any], ids: Sequence[str]) -> np.ndarray:
         )
         raise ValueError(msg)
     return as_matrix(vectors, ids=ids)
+
+
+def _cached_instead(pending: _Pending, error: Exception) -> list[Any]:
+    """The cached vectors when the model failed and was only asked again for all-zero ones; else raises."""
+    if pending.fallback is None:
+        raise error
+    _warn_retry_failed(error)
+    return pending.fallback
+
+
+def _warn_retry_failed(error: Exception) -> None:
+    warn_once(
+        "diversity:zero-retry-failed",
+        "%s: asking again for cached all-zero embeddings failed (%s); using the cached ones",
+        _OWNER,
+        error,
+    )
 
 
 def _warn_zero(ids: Sequence[str]) -> None:
@@ -452,12 +507,14 @@ def _warn_zero(ids: Sequence[str]) -> None:
 
 @dataclass(frozen=True)
 class _Pending:
-    """The vectors known before embedding, and what to embed: ``model`` is None when nothing is missing."""
+    """The vectors known before embedding, and what to embed: ``model`` is None when nothing is missing.
+    ``fallback`` holds the cached vectors when only cached all-zero ones are asked for again."""
 
     vectors: list[Any]
     missing: list[int]
     texts: list[str]
     model: BaseEmbedding | None
+    fallback: list[Any] | None
 
 
 @dataclass(frozen=True)
