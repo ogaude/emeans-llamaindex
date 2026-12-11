@@ -318,6 +318,32 @@ async def test_async_matches_sync_and_computes_off_the_loop(monkeypatch: pytest.
     assert model.async_calls == 2  # the stored node once (returned for 6 rows), node-2 once
 
 
+# One value dominates these rows: their normalised copies have an inner product more than 1e-6 below 1,
+# which emeans-core before 0.2.6 did not match at threshold=1.0.
+def rows_off_unit_norm(dim: int = 127, count: int = 5) -> np.ndarray:
+    x = np.repeat(np.linspace(2e-4, 3e-4, 400, dtype=np.float32)[:, None], dim, axis=1)
+    x[:, 0] = 1
+    unit = emeans_core.l2_normalize(x)
+    x = x[np.einsum("ij,ij->i", unit, unit, dtype=np.float64) < 1 - 1.02e-6]
+    assert len(x) >= count
+    return x[:count]
+
+
+@pytest.mark.parametrize("against", ["batch", "vectors", "store"])
+def test_exact_copies_match_at_threshold_one(against: str) -> None:
+    for row in rows_off_unit_norm():
+        reference: Any = None
+        if against == "vectors":
+            reference = ReferenceVectors(vectors=row[None], ids=["indexed"])
+        elif against == "store":
+            reference = SimpleVectorStore()
+            reference.add([TextNode(id_="indexed", text="t", embedding=row.tolist())])
+        x = np.stack([row, row]) if against == "batch" else row[None]
+        step = EMeansDedupTransformation(threshold=1.0, device="cpu", reference=reference)
+        kept = [n.node_id for n in step(make_nodes(x))]
+        assert kept == (["node-0"] if against == "batch" else [])
+
+
 # ---------------------------------------------------------------------- IngestionCache and workers
 
 

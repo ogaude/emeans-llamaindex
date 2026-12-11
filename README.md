@@ -5,7 +5,7 @@ built on e-means through [emeans-core](https://github.com/ogaude/emeans-core).
 e-means is Meta FAIR's mini-batch k-means
 ([paper](https://arxiv.org/abs/2611.09501)), shipped in faiss as `contrib/e_means`.
 
-**Status: alpha (0.1.0).** While in 0.x, a breaking change bumps the minor version. See also my other
+**Status: alpha (0.1.1).** While in 0.x, a breaking change bumps the minor version. See also my other
 [e-means repositories](https://github.com/ogaude?tab=repositories&q=e-means).
 
 ## Install

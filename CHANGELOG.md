@@ -7,9 +7,12 @@ the minor version.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-11
+
 ### Changed
 
 - Requires `emeans-core>=0.2.6,<0.3` (was `>=0.2.5,<0.3`), also for `[rocm]`.
+- Docs: the README summarises the benchmarks and says what e-means is; the package description does too.
 
 ### Fixed
 
